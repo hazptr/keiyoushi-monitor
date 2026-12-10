@@ -336,7 +336,7 @@ def build(args) -> dict:
     listed = {x["id"] for x in exts}
     for f in sorted(ext_source.glob("src/*/*/build.gradle.kts")):
         ext = "/".join(f.parent.relative_to(ext_source / "src").parts)
-        if ext not in listed and 'libVersion = "1.6"' in f.read_text():
+        if ext not in listed and 'libVersion = "1.4"' not in f.read_text():
             exts.append({"id": ext, "lang": ext.split("/")[0], **gradle_fields(ext_source, ext), "status": "pending"})
 
     for x in exts:

@@ -5,7 +5,7 @@
 #   build-all.sh <extensions-source-checkout> <ext-list-file> <archive-out.tar.zst>
 #
 # <ext-list-file>: one "<lang>/<name>" per line (blank lines/comments skipped), or the single word
-# ALL to build every 1.6 extension in the checkout.
+# ALL to build every extension in the checkout.
 set -euo pipefail
 WT=$(realpath "$1"); LIST=$2; ARCHIVE=$(realpath -m "$3")
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)

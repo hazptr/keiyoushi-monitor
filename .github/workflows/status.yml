@@ -229,6 +229,8 @@ jobs:
       HAS_PUBLIC_PROXIES: ${{ secrets.RECHECK_PROXIES != '' }}
     strategy:
       fail-fast: false
+      # The account runs at most 20 jobs at once across all repos; leave room for other CI.
+      max-parallel: 12
       matrix:
         shard: ${{ fromJSON(needs.build.outputs.shard_indices) }}
     steps:

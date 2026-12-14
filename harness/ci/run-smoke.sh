@@ -64,8 +64,10 @@ SMOKE_URL=
 
 echo "[run-smoke] running $SRC (smoke, --direct, chrome WebView)" >&2
 set +e
+# -Xss16m: java.util.regex recurses per loop iteration and overflows the 1 MB default where Android's
+# ICU-backed regex does not recurse (koi's htmlContent literal needs 2 MB)
 EXT_RUN_DATA="$DATA" EXT_RUN_WEBVIEW_SOCK="$WV_SOCK" \
-  "${EXT_RUN_JAVA_BIN:-java}" -XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -XX:TieredStopAtLevel=1 -Xshare:auto \
+  "${EXT_RUN_JAVA_BIN:-java}" -Xss16m -XX:+UnlockDiagnosticVMOptions -XX:-BytecodeVerificationRemote -XX:TieredStopAtLevel=1 -Xshare:auto \
   "${EXTRA_OPTS[@]}" \
   -cp "$CP" keiyoushi.extrun.MainKt --class "$CLASS" --direct --browser chrome --json smoke ${SMOKE_URL:+"$SMOKE_URL"} "${VERBOSE_FLAG[@]}" \
   >"${OUT:-/dev/stdout}" 2>"$DATA/stderr.log"

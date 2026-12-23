@@ -18,13 +18,15 @@ are measured through the proxy itself. An extension goes first to proxies in the
 recheck last passed from (the previous status.json, RECHECK_PREVIOUS), then a country it wants
 (recheck/geo.tsv, else LANG_COUNTRY), then those named in RECHECK_PROXY_ORDER, then the rest in a
 stable per-extension shuffle that alternates plain and WARP exits. It moves to the next proxy only
-while the result is still a block or an error, at most RECHECK_MAX_TRIES (default 3) proxies.
+while the result is still a block or an error, at most RECHECK_MAX_TRIES (default 3) proxies, and
+the whole recheck stops after RECHECK_MAX_MIN (default 150) minutes with what it has.
 The console shows proxy names, countries and status words only.
 """
 import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -206,7 +208,7 @@ def stop_webview() -> None:
     time.sleep(2)
 
 
-def run_group(proxy: dict, exts: list[str], wt: str, dist: str, out: Path) -> dict[str, tuple[str, str]]:
+def run_group(proxy: dict, exts: list[str], wt: str, dist: str, out: Path, deadline: float) -> dict[str, tuple[str, str]]:
     out.mkdir(parents=True, exist_ok=True)
     (out / "shard.txt").write_text("\n".join(exts) + "\n")
     h, p = proxy["host"], proxy["port"]
@@ -216,7 +218,15 @@ def run_group(proxy: dict, exts: list[str], wt: str, dist: str, out: Path) -> di
                                       f"-Dhttps.proxyPort={p} -Dhttp.proxyHost={h} -Dhttp.proxyPort={p}".strip()}
     log(f"{len(exts)} extension(s) via {proxy['name']} ({proxy['cc']})")
     stop_webview()
-    subprocess.run([str(HERE / "run-shard.sh"), wt, dist, str(out / "shard.txt"), str(out)], env=env)
+    # Its own process group: at the deadline the shell and the JVM it is running both have to go.
+    proc = subprocess.Popen([str(HERE / "run-shard.sh"), wt, dist, str(out / "shard.txt"), str(out)],
+                            env=env, start_new_session=True)
+    try:
+        proc.wait(timeout=max(1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        log("out of time; stopping this group")
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
     stop_webview()
     return read_tsv(out / "results.tsv")
 
@@ -267,6 +277,7 @@ def main():
         worked = load_worked(os.environ.get("RECHECK_PREVIOUS", ""))
         orders = {e: proxy_order(e, proxies, geo, ranking, worked) for e in exts}
         tries = max(1, int(os.environ.get("RECHECK_MAX_TRIES") or 3))
+        deadline = time.monotonic() + 60 * float(os.environ.get("RECHECK_MAX_MIN") or 150)
         pending = [e for e in exts if orders[e]]
         for rnd in range(tries):
             groups: dict[str, list[str]] = {}
@@ -275,14 +286,21 @@ def main():
                     groups.setdefault(orders[e][rnd]["name"], []).append(e)
             pending = []
             for name, group in groups.items():
+                if time.monotonic() >= deadline:
+                    break
                 proxy = next(p for p in proxies if p["name"] == name)
                 run_dir = work / f"r{rnd}-{name}"
-                rows = run_group(proxy, group, wt, dist, run_dir)
+                rows = run_group(proxy, group, wt, dist, run_dir, deadline)
                 for e in group:
+                    if e not in rows and time.monotonic() >= deadline:
+                        continue  # never got its turn
                     a = attempt(wt, run_dir, e, *rows.get(e, ("error", "")), proxy["cc"])
                     result.setdefault(e, []).append(a)
                     if a["status"] in ("maybe", "error"):
                         pending.append(e)
+            if time.monotonic() >= deadline:
+                print("::warning::recheck ran out of time; some sources got fewer tries or none")
+                break
             if not pending:
                 break
     (out / "recheck.json").write_text(json.dumps(result, indent=1))

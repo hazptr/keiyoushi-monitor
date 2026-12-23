@@ -10,6 +10,10 @@ mkdir -p "$OUT/json" "$OUT/logs"
 TSV="$OUT/results.tsv"
 printf 'ext\tstatus\tsecs\tsummary\tvia\n' >"$TSV"
 
+# The harness stops a smoke run at this many seconds and reports it as failed on the step it was in (the slowest
+# working source needs under 5 min; a site that holds every connection open would otherwise take half an hour).
+export EXT_RUN_SMOKE_MAX_S=${EXT_RUN_SMOKE_MAX_S:-480}
+
 WV_SOCK=$OUT/webview.sock
 # Diagnostics only: EXT_RUN_WV_CF_DEBUG=1 in the environment (set it by hand, e.g. for a local
 # debug run — no status.yml input wires this up today) saves Turnstile click screenshots next to
@@ -41,7 +45,9 @@ while IFS= read -r ext; do
   "$HERE/run-smoke.sh" "$WT" "$ext" "$DIST" "$WV_SOCK" "$json" >"$log" 2>&1
   rc=$?
   if [ $rc -ne 0 ]; then
-    if has_real_result "$json"; then
+    if [ $(( $(date +%s) - t0 )) -ge "$EXT_RUN_SMOKE_MAX_S" ]; then
+      echo "[run-shard] $ext hit the ${EXT_RUN_SMOKE_MAX_S}s limit; not retrying" >>"$log"
+    elif has_real_result "$json"; then
       echo "[run-shard] $ext failed (exit $rc) with a result; retrying in 60s" >>"$log"
       sleep 60
       t0=$(date +%s) # time the retry, like the attempt that counts

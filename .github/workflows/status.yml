@@ -267,7 +267,10 @@ jobs:
         run: |
           sudo apt-get install -y -qq zstd >/dev/null || true
           proto/harness/ci/extract-build.sh build.tar.zst extensions-source
+      # Both limits sit under the 6 h job limit: hitting that one cancels the job, which skips the upload
+      # and, with it, publishing the whole run.
       - name: smoke shard ${{ matrix.shard }}
+        timeout-minutes: 170
         env:
           EXT_RUN_JAVA_BIN: ${{ env.JAVA_HOME_21_X64 }}/bin/java
           EXT_RUN_PREBUILT: "1"
@@ -304,6 +307,7 @@ jobs:
           persist-credentials: false
       - name: recheck through the proxies
         if: always() && steps.flagged.outputs.any == '1'
+        timeout-minutes: 165
         env:
           RECHECK_PREVIOUS: gh-pages/status.json
           EXT_RUN_JAVA_BIN: ${{ env.JAVA_HOME_21_X64 }}/bin/java

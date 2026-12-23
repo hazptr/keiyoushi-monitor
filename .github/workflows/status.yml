@@ -96,7 +96,7 @@ jobs:
         with:
           distribution: temurin
           java-version: ${{ env.RUNTIME_JAVA_VERSION }}
-      - uses: gradle/actions/setup-gradle@d156388eb19639ec20ade50009f3d199ce1e2808 # v4.1.0
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
         with:
           cache-read-only: false
           # S12: gradle/actions/setup-gradle v4 has no `cache-prefix`/explicit-namespace input
@@ -166,7 +166,7 @@ jobs:
           java-version: |
             ${{ env.ANDROID_JAVA_VERSION }}
             ${{ env.RUNTIME_JAVA_VERSION }}
-      - uses: gradle/actions/setup-gradle@d156388eb19639ec20ade50009f3d199ce1e2808 # v4.1.0
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5.0.2
         with:
           # Keyed by the kei commit: the extension-build cache from one keiyoushi commit never
           # bleeds into a build at a different commit, and (unlike build-runtime's cache) this

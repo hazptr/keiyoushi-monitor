@@ -118,7 +118,8 @@ open class Paint @JvmOverloads constructor(flags: Int = 0) {
     internal fun awtFont(): Font {
         val tf = getTypeface()
         val base = tf?.awtFont ?: Font(Font.SANS_SERIF, Font.PLAIN, 1)
-        val style = if (tf === Typeface.DEFAULT_BOLD || base.isBold || isFakeBoldText) Font.BOLD else Font.PLAIN
+        val bold = if (tf === Typeface.DEFAULT_BOLD || base.isBold || isFakeBoldText) Font.BOLD else Font.PLAIN
+        val style = bold or (base.style and Font.ITALIC)
         val family = when (tf) {
             Typeface.MONOSPACE -> Font(Font.MONOSPACED, style, 1)
             Typeface.SERIF -> Font(Font.SERIF, style, 1)
@@ -129,6 +130,9 @@ open class Paint @JvmOverloads constructor(flags: Int = 0) {
     }
 
     internal fun frc() = FontRenderContext(null, isAntiAlias, true)
+
+    /** Whether the font can draw [string] (AWT's own fallback fonts count, as Android's do). */
+    fun hasGlyph(string: String): Boolean = string.isNotEmpty() && awtFont().canDisplayUpTo(string) == -1
 
     fun measureText(text: String): Float = if (text.isEmpty()) 0f else awtFont().getStringBounds(text, frc()).width.toFloat()
     fun measureText(text: String, start: Int, end: Int): Float = measureText(text.substring(start, end))

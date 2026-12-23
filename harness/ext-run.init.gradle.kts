@@ -4,6 +4,9 @@
 // (its own classes + :core + lib/lib-multisrc project deps) to build/ext-run/classpath.txt.
 // lib-classpath.txt: the extensions-lib jar it compiles against, which ext-run.sh puts after the runtime, so API
 // classes the runtime doesn't implement yet (a proposed API on a fork's lib) load from the lib itself.
+// preview-classpath.txt: on a branch whose build-logic has the preview API pass (task `previewDebugApi`, over every
+// class of the variant), that pass's output jar, which ext-run.sh runs instead of the class dirs: the same rewritten
+// classes the APK and the jar are built from. Empty elsewhere.
 abstract class ExtRunClasspath : DefaultTask() {
     @get:InputFiles
     abstract val entries: ConfigurableFileCollection
@@ -11,16 +14,23 @@ abstract class ExtRunClasspath : DefaultTask() {
     @get:InputFiles
     abstract val libEntries: ConfigurableFileCollection
 
+    @get:InputFiles
+    abstract val previewEntries: ConfigurableFileCollection
+
     @get:OutputFile
     abstract val output: RegularFileProperty
 
     @get:OutputFile
     abstract val libOutput: RegularFileProperty
 
+    @get:OutputFile
+    abstract val previewOutput: RegularFileProperty
+
     @TaskAction
     fun write() {
         output.get().asFile.writeText(entries.files.filter { it.exists() }.joinToString("\n") { it.absolutePath } + "\n")
         libOutput.get().asFile.writeText(libEntries.files.filter { it.exists() }.joinToString("\n") { it.absolutePath } + "\n")
+        previewOutput.get().asFile.writeText(previewEntries.files.filter { it.exists() }.joinToString("") { it.absolutePath + "\n" })
     }
 }
 
@@ -49,8 +59,11 @@ allprojects {
                 entries.from(layout.buildDirectory.dir("intermediates/javac/debug/compileDebugJavaWithJavac/classes"))
                 entries.from(deps)
                 libEntries.from(libJars)
+                // AGP registers the variant's tasks after this hook runs, hence the lookup at execution.
+                previewEntries.from(provider { if ("previewDebugApi" in tasks.names) tasks.getByName("previewDebugApi").outputs.files else files() })
                 output.set(layout.buildDirectory.file("ext-run/classpath.txt"))
                 libOutput.set(layout.buildDirectory.file("ext-run/lib-classpath.txt"))
+                previewOutput.set(layout.buildDirectory.file("ext-run/preview-classpath.txt"))
             }
         }
     }

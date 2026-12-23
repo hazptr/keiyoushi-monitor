@@ -9,6 +9,11 @@ import java.io.File
  */
 class Typeface private constructor(val awtFont: Font?) {
     companion object {
+        const val NORMAL = 0
+        const val BOLD = 1
+        const val ITALIC = 2
+        const val BOLD_ITALIC = 3
+
         // @JvmField: Android's Typeface.DEFAULT etc. are real static fields (getstatic in compiled
         // extensions), not a getter method; a plain `val` here would be a NoSuchFieldError.
         @JvmField val DEFAULT = Typeface(null)
@@ -16,6 +21,23 @@ class Typeface private constructor(val awtFont: Font?) {
         @JvmField val MONOSPACE = Typeface(null)
         @JvmField val SANS_SERIF = Typeface(null)
         @JvmField val SERIF = Typeface(null)
+
+        /** [family] in another style; android's style bits are AWT's. */
+        @JvmStatic
+        fun create(family: Typeface?, style: Int): Typeface {
+            val base = family?.awtFont ?: when (family) {
+                MONOSPACE -> Font(Font.MONOSPACED, Font.PLAIN, 1)
+                SERIF -> Font(Font.SERIF, Font.PLAIN, 1)
+                else -> Font(Font.SANS_SERIF, Font.PLAIN, 1)
+            }
+            return Typeface(base.deriveFont(style))
+        }
+
+        @JvmStatic
+        fun create(familyName: String?, style: Int): Typeface = create(
+            when (familyName) { "monospace" -> MONOSPACE; "serif" -> SERIF; else -> SANS_SERIF },
+            style,
+        )
 
         @JvmStatic
         fun createFromAsset(assetManager: Any?, path: String): Typeface = DEFAULT

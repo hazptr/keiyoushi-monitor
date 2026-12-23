@@ -38,11 +38,16 @@ object CfClearances {
     private val earned = ConcurrentHashMap<String, Earned>()
 
     @Volatile private var loaded = false
+    private val told = ConcurrentHashMap.newKeySet<String>()
 
     /** [request] with the solving browser's UA, if it will carry a cf_clearance our WebView earned. */
     fun withUserAgent(request: Request): Request {
         val ua = userAgentFor(request.url) ?: return request
-        return if (request.header("User-Agent") == ua) request else request.newBuilder().header("User-Agent", ua).build()
+        if (request.header("User-Agent") == ua) return request
+        if (told.add(request.url.host)) {
+            System.err.println("  ! cloudflare: ${request.url.host} gets the User-Agent of the browser that earned its cf_clearance, not the source's (--user-agent app: don't use stored clearances)")
+        }
+        return request.newBuilder().header("User-Agent", ua).build()
     }
 
     fun userAgentFor(url: HttpUrl): String? {
@@ -72,6 +77,7 @@ object CfClearances {
     private fun ensureLoaded() {
         if (loaded) return
         loaded = true
+        if (Harness.userAgentGiven) return
         val now = System.currentTimeMillis()
         read().forEach { (domain, e) ->
             val o = e.jsonObject

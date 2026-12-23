@@ -13,6 +13,7 @@ started on the first WebView and closed after IDLE_BROWSER_S without one; the pr
 IDLE_EXIT_S without connections (ext-run.sh starts it again).
 """
 import asyncio
+import random
 import base64
 import json
 import re
@@ -80,6 +81,7 @@ CHROME_ARGS = [
     "--disable-dev-shm-usage", "--disable-session-crashed-bubble", "--disable-search-engine-choice-screen",
     "--disable-features=IsolateOrigins,site-per-process,HttpsUpgrades", "--no-sandbox", "--lang=en-US", *PROXY_ARGS,
     f"--window-size={WINDOW[0]},{WINDOW[1]}", *GPU_ARGS,
+    "--disable-auto-reload", # Chrome retries a failed page by itself, a WebView doesn't
     "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding", "--disable-background-timer-throttling",
 ]
 
@@ -104,6 +106,34 @@ def same_url(a, b):
 
 
 # ---------------------------------------------------------------- CDP connection (flattened sessions)
+
+async def human_click(ev, x, y):
+    """A person's click, for ev(type, x, y, **extra) = one Input.dispatchMouseEvent: a curved approach from
+    elsewhere on the page, a short settle, a press held ~0.1-0.25 s while the hand drifts a pixel or two,
+    released a little off the press point. Bot checks score a teleporting, zero-length click."""
+    sx, sy = x + random.uniform(-380, 380), y + random.uniform(120, 340)
+    cx, cy = (sx + x) / 2 + random.uniform(-90, 90), (sy + y) / 2 + random.uniform(-60, 60)
+    steps = random.randint(18, 32)
+    for i in range(1, steps + 1):
+        e = 1 - (1 - i / steps) ** 3  # ease out: fast start, slow arrival
+        await ev("mouseMoved", (1 - e) ** 2 * sx + 2 * (1 - e) * e * cx + e * e * x + random.uniform(-0.8, 0.8),
+                 (1 - e) ** 2 * sy + 2 * (1 - e) * e * cy + e * e * y + random.uniform(-0.8, 0.8))
+        await asyncio.sleep(random.uniform(0.008, 0.022))
+    await ev("mouseMoved", x, y)
+    await asyncio.sleep(random.uniform(0.08, 0.25))
+    await ev("mousePressed", x, y, button="left", buttons=1, clickCount=1)
+    hold, px, py = random.uniform(0.09, 0.24), x, y
+    for _ in range(random.randint(1, 3)):
+        await asyncio.sleep(hold / 3)
+        px, py = px + random.uniform(-1.2, 1.2), py + random.uniform(-1.2, 1.2)
+        await ev("mouseMoved", px, py, button="left", buttons=1)
+    await ev("mouseReleased", px, py, button="left", buttons=0, clickCount=1)
+
+
+def checkbox_point(x, y, h):
+    """Somewhere on the Turnstile checkbox (~28 px in from the widget's left edge, vertically centred)."""
+    return x + random.uniform(22, 34), y + h / 2 + random.uniform(-4, 4)
+
 
 class CDPError(Exception):
     pass
@@ -585,6 +615,7 @@ class View:
         self.record = bool(m.get("record"))
         self.user_agent = m.get("userAgent")
         self.js = m.get("javaScriptEnabled") is not False
+        self.density = float(m.get("density") or 0)  # the emulated display's density: the page's devicePixelRatio
         self.pending_data = None
         self.nav_headers = None
         self.blank_requested = False
@@ -728,6 +759,11 @@ class Client:
         ]
         if st.user_agent or st.ua_metadata:
             cmds.append(send("Network.setUserAgentOverride", self.ua_override(st)))
+        if kind == "page" and st.density > 0:
+            # devicePixelRatio = the display density, as in an app WebView (a source scales the page's CSS pixels by
+            # it for MotionEvents); the window keeps its size, so the CSS viewport and screen stay desktop Chrome's.
+            cmds.append(send("Emulation.setDeviceMetricsOverride", {
+                "width": 0, "height": 0, "deviceScaleFactor": st.density, "mobile": False}))
         if kind == "page":
             # Only the page (and its in-process frames): bypassing CSP inside an out-of-process
             # iframe makes Cloudflare's Turnstile frame fail its managed challenge (checked on
@@ -974,18 +1010,14 @@ class Client:
         return None
 
     async def click(self, st, x, y):
-        """A user's tap with a mouse: in from the side, a pause, press, release; on the page session
-        (CDP routes it into the widget's frame). The window comes to the front first, as the WebView a
-        user taps is the one on screen."""
+        """A user's tap with a mouse (human_click), on the page session (CDP routes it into the widget's frame).
+        The window comes to the front first, as the WebView a user taps is the one on screen."""
         cdp, sid = st.b.cdp, st.session
         await cdp.send("Page.bringToFront", None, sid)
-        await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x - 60, "y": y + 25}, sid)
-        await asyncio.sleep(0.12)
-        await cdp.send("Input.dispatchMouseEvent", {"type": "mouseMoved", "x": x, "y": y}, sid)
-        await asyncio.sleep(0.2)
-        for kind in ("mousePressed", "mouseReleased"):
-            await cdp.send("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1}, sid)
-            await asyncio.sleep(0.09)
+
+        async def ev(kind, px, py, **extra):
+            await cdp.send("Input.dispatchMouseEvent", {"type": kind, "x": px, "y": py, **extra}, sid)
+        await human_click(ev, x, y)
 
     async def push_clearance(self, st):
         """After a tick, a new cf_clearance goes to the JVM's jar at once (a `cookies` event), as the app's
@@ -1031,14 +1063,15 @@ class Client:
                     shown_at = shown_at or now
                     if now - shown_at >= TICK_FIRST_S and now - last_tick >= TICK_GAP_S:
                         x, y, w, h = box
-                        await self.cf_debug_shot(st, f"before-tick{st.ticks + 1}", box, (x + 28, y + h / 2))
-                        await self.click(st, x + 28, y + h / 2)
+                        px, py = checkbox_point(x, y, h)
+                        await self.cf_debug_shot(st, f"before-tick{st.ticks + 1}", box, (px, py))
+                        await self.click(st, px, py)
                         st.ticks += 1
                         last_tick = last_seen = time.monotonic()
                         self.send({"ev": "tick", "wid": st.wid, "url": st.url, "n": st.ticks})
                         if CF_DEBUG:
                             await asyncio.sleep(2)
-                        await self.cf_debug_shot(st, f"after-tick{st.ticks}", box, (x + 28, y + h / 2))
+                        await self.cf_debug_shot(st, f"after-tick{st.ticks}", box, (px, py))
                 if st.ticks:
                     await self.push_clearance(st)
                 await asyncio.sleep(1)
@@ -1118,7 +1151,8 @@ class Client:
         if p.get("canceled") and text in ("", "net::ERR_FAILED"):
             text = "net::ERR_ABORTED"
         self.net(st, r, 0, via or "failed", text)
-        if via in ("blocked", "miss"):
+        # A miss is the harness's doing, so only the page itself failing shows, as with no network on a device.
+        if via == "blocked" or (via == "miss" and not r["isMainFrame"]):
             return
         self.send({"ev": "error", "wid": st.wid, "url": r["url"], "method": r["method"],
                    "isMainFrame": r["isMainFrame"], "description": text})

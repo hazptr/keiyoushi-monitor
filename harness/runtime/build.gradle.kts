@@ -40,7 +40,9 @@ dependencies {
     implementation("org.graalvm.polyglot:js-community:24.2.1")
     // WebP decoding for the android.graphics shim (BitmapFactory). Read-only: there's no WebP
     // ImageIO *writer* here, so Bitmap.compress(WEBP, ...) falls back to PNG bytes.
-    implementation("com.twelvemonkeys.imageio:imageio-webp:3.12.0")
+    implementation("com.twelvemonkeys.imageio:imageio-webp:3.14.0") // 3.15 refuses very flat images (its size guard)
+    // PDF pages for the android.graphics.pdf.PdfRenderer shim.
+    implementation("org.apache.pdfbox:pdfbox:3.0.5")
     // Android's security providers (Conscrypt, BC) accept "AES/CBC/PKCS7Padding" etc.; the JDK's SunJCE
     // doesn't. Registered last (Main.kt), as a fallback for what the JDK lacks.
     implementation("org.bouncycastle:bcprov-jdk18on:1.82")

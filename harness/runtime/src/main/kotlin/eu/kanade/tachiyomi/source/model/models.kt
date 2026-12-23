@@ -3,20 +3,6 @@ package eu.kanade.tachiyomi.source.model
 import android.net.Uri
 import kotlinx.serialization.json.JsonObject
 
-data class ChapterAudio(
-    val tracks: List<AudioTrack> = emptyList(),
-    val cues: List<AudioCue> = emptyList(),
-)
-
-data class AudioTrack(val id: String, val url: String)
-
-data class AudioCue(
-    val trackId: String,
-    val fromPageIndex: Int,
-    val toPageIndex: Int,
-    val priority: Int = 0,
-)
-
 sealed class Filter<T>(val name: String, var state: T) {
     open class Header(name: String) : Filter<Any>(name, 0)
     open class Separator(name: String = "") : Filter<Any>(name, 0)
@@ -60,9 +46,7 @@ class Page(
     val url: String = "",
     var imageUrl: String? = null,
     var uri: Uri? = null,
-) {
-    var chapterAudio: ChapterAudio? = null
-}
+)
 
 class SMangaUpdate(val manga: SManga, val chapters: List<SChapter>)
 
@@ -108,6 +92,9 @@ interface SManga {
     var update_strategy: UpdateStrategy
     var memo: JsonObject
     var initialized: Boolean
+
+    // Mihon's own helper up to 0.21: a getter with no setter, which core's probes must not take for the 1.7 member
+    fun getGenres(): List<String>? = genre?.split(", ")?.map { it.trim() }?.filterNot { it.isBlank() }?.distinct()
 
     companion object {
         const val UNKNOWN = 0

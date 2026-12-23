@@ -21,6 +21,12 @@ open class Rect @JvmOverloads constructor(@JvmField var left: Int = 0, @JvmField
         left += dx; right += dx; top += dy; bottom += dy
     }
 
+    fun inset(dx: Int, dy: Int) = inset(dx, dy, dx, dy)
+
+    fun inset(left: Int, top: Int, right: Int, bottom: Int) {
+        this.left += left; this.top += top; this.right -= right; this.bottom -= bottom
+    }
+
     fun contains(x: Int, y: Int) = x in left until right && y in top until bottom
 
     override fun toString() = "Rect($left, $top, $right, $bottom)"

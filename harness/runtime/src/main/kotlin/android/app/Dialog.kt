@@ -76,7 +76,8 @@ open class Dialog @JvmOverloads constructor(
         showing = true
         hidden = false
         val content = contentView?.let { " (${it.javaClass.simpleName})" }.orEmpty()
-        System.err.println("  ! app: a Dialog$content is showing over the app's screen; in the app the user sees it")
+        // A Presentation shows on its own (virtual) display, not over the app's screen
+        if (this !is Presentation) System.err.println("  ! app: a Dialog$content is showing over the app's screen; in the app the user sees it")
         // ext-run: with --pause a WebView shown to the user can be driven while the source waits (`ext-run cdp`).
         (contentView as? android.webkit.WebView ?: (contentView as? android.view.ViewGroup)?.findWebView())
             ?.takeIf { keiyoushi.extrun.Hold.pause && held == null }

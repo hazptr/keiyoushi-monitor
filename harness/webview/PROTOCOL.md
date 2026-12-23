@@ -30,7 +30,7 @@ WebView with `wid` and wait until that view's `open` has finished (an unknown `w
 | op | fields | reply value | meaning |
 |---|---|---|---|
 | `defaultUserAgent` | `browser` | string | The engine's own UA (no `HeadlessChrome`). Starts the browser if needed. Backs `WebSettings.getDefaultUserAgent`. |
-| `open` | `wid`, `browser`, `userAgent` (string or null), `javaScriptEnabled`, `blockImages`, `bridges`, `serve`, `live`, `record`, `cookies`, `startScripts`, `messageListeners`, `uaMetadata`, `includeCookies`, `originHeaders` | (sent without id) | Create the page: one isolated cookie/storage context + one page, nothing loaded. Sent on the WebView's first load. See below. |
+| `open` | `wid`, `browser`, `userAgent` (string or null), `javaScriptEnabled`, `density`, `blockImages`, `bridges`, `serve`, `live`, `record`, `cookies`, `startScripts`, `messageListeners`, `uaMetadata`, `includeCookies`, `originHeaders` | (sent without id) | Create the page: one isolated cookie/storage context + one page, nothing loaded. Sent on the WebView's first load. See below. |
 | `load` | `wid`, `url`, `headers` (object) | null, at once | Navigate the main frame. `headers` are added to that navigation's main-frame request only (to the first request matching `url`). `about:blank` counts as a requested load (events are reported for it). |
 | `loadData` | `wid`, `baseUrl` (string or null), `html`, `mimeType` | null, at once | `loadDataWithBaseURL`. With an http(s) `baseUrl`: navigate to `baseUrl` and answer that main-frame document request with `html` (`<mimeType>; charset=utf-8`, status 200), so the page has that origin and nothing is fetched. Otherwise: replace the current (about:blank) document with `html`. |
 | `eval` | `wid`, `script` | string | `evaluateJavascript` in the main frame's main world: the script's completion value, JSON-encoded (`JSON.stringify` semantics); `"null"` for `undefined`, functions, non-serialisable values and thrown errors (an error also produces a `console` event at level `error`, text starting `Uncaught `). Promises are not awaited (`"{}"`). |
@@ -60,6 +60,8 @@ WebView with `wid` and wait until that view's `open` has finished (an unknown `w
   before page scripts run, and each call becomes a `bridge` event. Calls return `undefined` to the page.
 - `tick` (default true): tick Turnstile checkboxes the page shows, as the app's user would (README
   "Turnstile"); each tick sends a `tick` event, and after one a new `cf_clearance` sends `cookies` at once.
+- `density`: the emulated display's density (`DisplayMetrics.density`): the page's `devicePixelRatio`, as in an
+  app WebView; the window and so the CSS viewport and `screen` keep their size. 0 or absent = Chrome's own.
 - `blockImages`: fail image requests (`blocked`), without asking the JVM.
 - `serve`, `live`, `record`: fixture mode, see "Requests". The JVM sends `serve` with `--fixtures` or
   `--map`, `live` unless `--offline`, `record` with `--fixtures` and not `--offline` (`serve`/`record`
@@ -118,13 +120,13 @@ practice.
 2. image and `blockImages` -> failed (`via: blocked`, `error` like `net::ERR_BLOCKED_BY_CLIENT`), no `error` event;
 3. `intercept` -> a non-null reply is the response (`via: intercept`);
 4. if `serve`: `serve` -> a non-null reply is the response; else, if not `live`, fail it as offline
-   (`via: miss`, no `error` event);
+   (`via: miss`, an `error` event only for the main frame);
 5. otherwise it goes to the network (`via: live`), with the `load` op's extra headers if it's that
    navigation. Engine caches are bypassed, so every request is seen.
 
 After a request ends the backend sends one `net` (redirect hops each get one, with their 3xx
 status); a failure (status 0, `error` = engine error text) also sends `error` unless it was
-`blocked`/`miss`. With `record`, every `live` request of type `document`, `script`, `xhr`, `fetch`
+`blocked` or a `miss` outside the main frame. With `record`, every `live` request of type `document`, `script`, `xhr`, `fetch`
 or `stylesheet` whose status is not 3xx also sends `record` with the response body.
 
 ## Page events

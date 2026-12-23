@@ -22,6 +22,7 @@ class FixturesTest {
         dir.deleteRecursively()
         Harness.offline = false
         Harness.ignoreParams.clear()
+        Harness.fixturesDir = null
     }
 
     private fun get(url: String) = Request.Builder().url(url).build()
@@ -54,6 +55,9 @@ class FixturesTest {
         // Not a timestamp: a real parameter.
         assertNotEquals(plain, Transport.fixtureFile(dir, get("https://onf.test/reader_image.php?id=5&t=manga")))
         assertEquals("index", Transport.fixtureFile(dir, get("https://onf.test/?_=1763340000123")).name)
+        // Any name carrying the current epoch millis; an old 13-digit value is a real parameter.
+        assertEquals(plain, Transport.fixtureFile(dir, get("https://onf.test/reader_image.php?id=5&cv=${System.currentTimeMillis()}")))
+        assertNotEquals(plain, Transport.fixtureFile(dir, get("https://onf.test/reader_image.php?id=5&cv=1500000000000")))
         Harness.ignoreParams += "sig"
         assertEquals(plain, Transport.fixtureFile(dir, get("https://onf.test/reader_image.php?id=5&sig=abc")))
     }
@@ -154,6 +158,115 @@ class FixturesTest {
     }
 
     @Test
+    fun secretInAUrlRenamesTheFixture() {
+        Harness.fixturesDir = dir
+        val id = "Zk3vQ9pLr7TtXw2B"
+        val req = get("https://akuma.test/.well-known/ddos-guard/id/$id?x=1")
+        val body = "{\"id\":\"$id\"}".toRequestBody()
+        val post = Request.Builder().url("https://akuma.test/check").post(body).build()
+        val fixture = Transport.findFixture(dir, req)
+        Transport.saveWire(fixture, req, FixtureServer.Reply(200, "", listOf("Set-Cookie" to "__ddg2_=$id; Path=/"), ByteArray(0)))
+        Transport.saveWire(File(fixture.path + "#2"), req, FixtureServer.Reply(204, "", emptyList(), ByteArray(0)))
+        Transport.saveWire(Transport.findFixture(dir, post), post, FixtureServer.Reply(200, "", emptyList(), "ok".toByteArray()))
+        Secrets.scrubRecorded()
+        val ph = Secrets.placeholder(id)
+        val renamed = dir.resolve("akuma.test/.well-known__ddos-guard__id__$ph?x=1")
+        assertTrue(renamed.exists() && File(renamed.path + "#2.meta").exists(), dir.walk().toList().toString())
+        assertFalse(dir.walk().any { id in it.name })
+        assertEquals(renamed, Transport.findFixture(dir, get("https://akuma.test/.well-known/ddos-guard/id/$ph?x=1")))
+        assertEquals(renamed, Transport.findFixture(dir, req)) // a run that has the value itself
+        val replayed = Request.Builder().url(post.url).post("{\"id\":\"$ph\"}".toRequestBody()).build()
+        assertTrue(Transport.findFixture(dir, replayed).exists())
+    }
+
+    @Test
+    fun tokenFieldsAreRedactedUnused() {
+        val jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl"
+        val f = dir.resolve("t.test/refresh")
+        val body = """{"data":{"accessToken":"${jwt}A","refresh_token": "abcdefghijklmnopqrstuv","token":"$jwt","pages":{"token":"0123456789abcdef0123"}}}"""
+        Transport.saveWire(f, get("https://t.test/refresh"), FixtureServer.Reply(200, "", emptyList(), body.toByteArray()))
+        val kept = f.readText()
+        assertFalse(jwt in kept || "abcdefghijklmnopqrstuv" in kept, kept)
+        assertTrue("0123456789abcdef0123" in kept, "a page's own token stays: $kept")
+    }
+
+    @Test
+    fun binaryBodiesKeepTheirFraming() {
+        val token = "tokval_" + "7".repeat(60)
+        val req = Request.Builder().url("https://p.test/open").header("X-Auth-Token", token).build()
+        val bytes = byteArrayOf(0x0a, 0x43) + token.toByteArray() + byteArrayOf(0x10, 0x01)
+        val f = dir.resolve("p.test/open")
+        Transport.saveWire(f, req, FixtureServer.Reply(200, "", emptyList(), bytes))
+        val kept = f.readBytes()
+        assertEquals(bytes.size, kept.size)
+        val back = String(kept, 2, 67)
+        assertEquals(Secrets.placeholder(token), back.trimEnd('~'))
+        assertTrue(Secrets.carriesRedaction(back))
+        assertEquals(Secrets.placeholder(token), Secrets.redact("X-Auth-Token", back))
+    }
+
+    // ---- the server, in front of a local site ----
+
+    private fun <T> site(handler: (com.sun.net.httpserver.HttpExchange) -> Unit, block: (okhttp3.OkHttpClient, String) -> T): T {
+        val pool = java.util.concurrent.Executors.newCachedThreadPool()
+        val s = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        s.executor = pool
+        s.createContext("/") { handler(it) }
+        s.start()
+        try {
+            val client = okhttp3.OkHttpClient.Builder().readTimeout(java.time.Duration.ofSeconds(8)).also(FixtureServer::install).build()
+            return block(client, "http://127.0.0.1:${s.address.port}")
+        } finally {
+            s.stop(0)
+            pool.shutdownNow()
+        }
+    }
+
+    @Test
+    fun largePostResponseIsRecorded() {
+        Harness.fixturesDir = dir
+        val big = ("[" + "{\"id\":\"0123456789\",\"title\":\"Chapter\"},".repeat(140_000) + "0]").toByteArray()
+        for (chunked in listOf(false, true)) {
+            site({ x -> x.requestBody.readBytes(); x.sendResponseHeaders(200, if (chunked) 0 else big.size.toLong()); x.responseBody.use { it.write(big) } }) { client, base ->
+                val r = Request.Builder().url("$base/chapters").post("{\"c\":$chunked}".toRequestBody()).build()
+                assertEquals(big.size, client.newCall(r).execute().use { it.body.bytes().size })
+                assertContentEquals(big, Transport.findFixture(dir, r).readBytes())
+            }
+        }
+    }
+
+    @Test
+    fun openStreamArrivesAndIsRecordedWhenClosed() {
+        Harness.fixturesDir = dir
+        val gone = java.util.concurrent.CountDownLatch(1)
+        site({ x ->
+            x.sendResponseHeaders(200, 0)
+            val out = x.responseBody
+            out.write("CURRENT\n".toByteArray())
+            out.flush()
+            gone.await(20, java.util.concurrent.TimeUnit.SECONDS) // the site keeps it open
+            runCatching { x.close() }
+        }) { client, base ->
+            val r = get("$base/listen")
+            client.newCall(r).execute().use { assertEquals("CURRENT", it.body.source().readUtf8Line()) }
+            val f = Transport.findFixture(dir, r)
+            val deadline = System.currentTimeMillis() + 5_000
+            while (!File(f.path + ".meta").exists() && System.currentTimeMillis() < deadline) Thread.sleep(50)
+            assertEquals("CURRENT\n", f.readText())
+            assertTrue("\"partial\":true" in File(f.path + ".meta").readText())
+            gone.countDown()
+        }
+    }
+
+    @Test
+    fun interimResponsesAreSkipped() {
+        val raw = "HTTP/2 103 \r\nlink: <x>\r\n\r\nHTTP/2 200 \r\ncontent-type: text/plain\r\n\r\nhi".toByteArray()
+        val r = Transport.parseHttpFile(raw)!!
+        assertEquals(200, r.code)
+        assertEquals("hi", String(r.body))
+    }
+
+    @Test
     fun ordinaryValuesStayReadable() {
         val req = Request.Builder().url("https://w.test/a").header("Cookie", "auth_state=undefined; logged=true; lang=pt-BR").build()
         val fixture = dir.resolve("w.test/a")
@@ -199,5 +312,23 @@ class FixturesTest {
         // Non-GET names keep their body hash (unchanged by canonical naming).
         val r = Request.Builder().url("https://a.test/api?x=%2C").post("q".toRequestBody()).build()
         assertTrue(Transport.fixtureFile(dir, r).name.startsWith("api?x=,#POST-"))
+    }
+
+    @Test
+    fun wrappedEpochTokensLeftOutOfNamesOnlyWhenEnabled() {
+        val now = System.currentTimeMillis() / 1000
+        val payload = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString("$now|4b5ed938de41e4ff/b66c27db".toByteArray())
+        val query = "token=$payload.ulwPJnXtu53j-WMofgtTDu1tSApDrWpT&id=42"
+        try {
+            Harness.wrappedEpochParams = false
+            assertEquals(query, Transport.canonicalQuery(query)) // the manga rule: plain epoch millis only
+            Harness.wrappedEpochParams = true
+            assertEquals("id=42", Transport.canonicalQuery(query))
+            // An old epoch (a stored id, a date) isn't a time token.
+            val old = java.util.Base64.getEncoder().encodeToString("1500000000|abcd".toByteArray())
+            assertEquals("t2=$old", Transport.canonicalQuery("t2=$old"))
+        } finally {
+            Harness.wrappedEpochParams = false
+        }
     }
 }

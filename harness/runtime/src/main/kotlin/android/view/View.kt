@@ -93,6 +93,26 @@ open class View @JvmOverloads constructor(
         background = color
     }
 
+    // Scroll bars and overscroll: kept, not drawn (the sidecar page has its own).
+    private var verticalScrollBar = true
+    private var horizontalScrollBar = true
+    private var overScrollMode = OVER_SCROLL_IF_CONTENT_SCROLLS
+
+    open fun isVerticalScrollBarEnabled(): Boolean = verticalScrollBar
+    open fun setVerticalScrollBarEnabled(enabled: Boolean) {
+        verticalScrollBar = enabled
+    }
+
+    open fun isHorizontalScrollBarEnabled(): Boolean = horizontalScrollBar
+    open fun setHorizontalScrollBarEnabled(enabled: Boolean) {
+        horizontalScrollBar = enabled
+    }
+
+    open fun getOverScrollMode(): Int = overScrollMode
+    open fun setOverScrollMode(mode: Int) {
+        overScrollMode = mode
+    }
+
     open fun requestLayout() {}
     open fun invalidate() {}
 
@@ -124,5 +144,8 @@ open class View @JvmOverloads constructor(
         const val IMPORTANT_FOR_ACCESSIBILITY_YES = 1
         const val IMPORTANT_FOR_ACCESSIBILITY_NO = 2
         const val IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS = 4
+        const val OVER_SCROLL_ALWAYS = 0
+        const val OVER_SCROLL_IF_CONTENT_SCROLLS = 1
+        const val OVER_SCROLL_NEVER = 2
     }
 }

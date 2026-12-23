@@ -14,7 +14,12 @@ import eu.kanade.tachiyomi.source.model.SChapter
 import eu.kanade.tachiyomi.source.model.SManga
 import eu.kanade.tachiyomi.source.online.HttpSource
 import eu.kanade.tachiyomi.network.await
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -49,14 +54,18 @@ commands:
   details <manga-url> [..]    getMangaUpdate(fetchDetails only): the library update with "update metadata" on
   chapters <manga-url> [..]   getMangaUpdate(fetchChapters only): library update, deep link, migration
   pages <chapter-url> [memo]  getPageList; a full URL on baseUrl is reduced to its path; memo = the chapter's memo JSON.
-                               --images N: then load the first N images as the reader does (as smoke's pages step;
+                               --name NAME: the chapter's name, for a source that reads it
+                               --images N | A-B: then load the first N images, or the page indexes A to B, as the
+                               reader does; --parallel N: N at a time (the app's downloader: 5) (as smoke's pages step;
                                written to EXT_RUN_SAVE_IMAGES when set, which alone loads 2)
+                               --music N (--app preview): fetch the first N distinct Page.musicKey tracks as the app
+                               does (HttpSource.musicRequest, then source.client), the first one twice
   filters [--fetch]           print getFilterList() (after any --filter); --fetch waits for fetchFilterData first
   related <manga-url> [title] [memo]
                               fetchRelatedMangaList (Komikku related manga) on the stored manga (title, memo as for manga)
   covers <popular|latest|search q|url u|manga url> [--images N]
                               the listing (or manga) as usual, then its first N (default 3) thumbnail_url loaded the
-                               way the app's cover loader does (the source's client and headers)
+                               way the app's cover loader does (the source's client and headers, Cache-Control: no-store)
   sync <manga-url> [state | read|unread <chapter-url>... | favorite|unfavorite]
                               SyncableSource (proposed API): getSyncState, setChaptersRead, setFavorite
   sources                     list the sources the class provides
@@ -70,6 +79,7 @@ options:
   CloudflareInterceptor + WebView, the source's interceptors). Fixtures sit under it, at the socket.
   --fixtures DIR   replay what DIR has; record misses into DIR (what the app put on the wire, raw response)
   --offline        no network at all: a request without a fixture fails, naming the expected file
+  --fill-misses    with --fixtures: replay as --offline does, but fetch and record what DIR lacks (compare's base)
   --refresh        with --fixtures: re-fetch and overwrite existing fixtures
   --map URL=FILE[:STATUS]  serve one URL from a file: a body (a fixture's .meta is honoured) or a raw HTTP
                    response (status line, headers, blank line, body bytes); :STATUS sets the status
@@ -84,6 +94,11 @@ options:
                      Name               CheckBox on / TriState include      !Name  CheckBox off / TriState exclude
                      Group=Child, Group/Child[=include|exclude|true|false]  an item inside a Group
                      Child              an item inside a Group, when the name is unique; Select also takes #index
+  --pages A-B      popular, latest, search, url: these pages in order on one source instance, as scrolling does
+                   (for a source that keeps the previous page's cursor)
+  --genre 'A, B'   the stored manga's genres (manga, details, chapters, related, covers manga)
+  --user-agent UA  the app's default User-Agent setting; a held WebView (browse) sends it too, and stored
+                   Cloudflare clearances, which need the solving browser's own, aren't used. "app" = Mihon's default
   --page N         the page for popular, latest, search and url (default 1; same as their [page] argument)
   --fetch-filters  wait for fetched filter data (KeiSource fetchFilterData) before building the filters; a
                    --filter that the initial list lacks waits for them by itself on a source that fetches filters
@@ -102,7 +117,12 @@ private class Opts {
     val filterSpecs = mutableListOf<String>()
     var fetchFilters = false
     var page: Int? = null
-    var images: Int? = null
+    var pages: IntRange? = null
+    var images: IntRange? = null
+    var parallel = 1
+    var name: String? = null
+    var genre: String? = null
+    var music: Int? = null
 }
 
 fun main(args: Array<String>) {
@@ -114,6 +134,7 @@ fun main(args: Array<String>) {
             "--class" -> o.cls = next()
             "--fixtures" -> Harness.fixturesDir = File(next())
             "--offline" -> Harness.offline = true
+            "--fill-misses" -> Harness.fillMisses = true
             "--refresh" -> Harness.refresh = true
             "--direct", "--app" -> Unit // the app's stack is the only mode
             "--live", "--keep-ua" -> die("ext-run: $a is gone: ext-run always runs the app's network stack; look at a site with browser TLS via site-fetch", 2)
@@ -128,12 +149,21 @@ fun main(args: Array<String>) {
                 Harness.urlMap[Transport.mapKey(spec.substringBeforeLast('='))] = MapEntry(File(file), code)
             }
             "--fixture-ignore-param" -> Harness.ignoreParams += next()
-            "--images" -> o.images = next().toIntOrNull()?.takeIf { it >= 1 } ?: die("--images takes a count from 1")
+            "--images" -> next().let { v ->
+                o.images = v.toIntOrNull()?.takeIf { it >= 1 }?.let { 0 until it } ?: range(v)
+                    ?: die("--images takes a count from 1, or the page indexes A-B")
+            }
+            "--parallel" -> o.parallel = next().toIntOrNull()?.takeIf { it >= 1 } ?: die("--parallel takes a count from 1")
+            "--name" -> o.name = next()
+            "--genre" -> o.genre = next()
+            "--user-agent" -> Harness.setUserAgent(next())
+            "--music" -> o.music = next().toIntOrNull()?.takeIf { it >= 1 } ?: die("--music takes a count from 1")
             "--fetch" -> o.fetchFilters = true // `filters --fetch`
             "--pref" -> next().let { Harness.prefOverrides[it.substringBefore('=')] = it.substringAfter('=') }
             "--source" -> o.sourceSel = next()
             "--filter" -> o.filterSpecs += next()
             "--fetch-filters" -> o.fetchFilters = true
+            "--pages" -> o.pages = next().let { v -> range(v)?.takeIf { it.first >= 1 } ?: die("--pages takes a range of page numbers, e.g. 1-3") }
             "--page" -> o.page = next().toIntOrNull()?.takeIf { it >= 1 } ?: die("--page takes a page number from 1")
             "--json" -> o.json = true
             "--all" -> o.all = true
@@ -152,6 +182,7 @@ fun main(args: Array<String>) {
     val cls = o.cls ?: die(USAGE)
     if (o.rest.isEmpty()) die(USAGE)
     if (Harness.refresh && (Harness.offline || Harness.fixturesDir == null)) die("ext-run: --refresh needs --fixtures and the network (not --offline)", 2)
+    if (Harness.fillMisses && (Harness.offline || Harness.refresh || Harness.fixturesDir == null)) die("ext-run: --fill-misses needs --fixtures, without --offline or --refresh", 2)
 
     // What Android's runtime sets up before any app code runs.
     // http.agent: Dalvik's default ("Dalvik/2.1.0 (Linux; U; Android <release>; <model> Build/<id>)"), from the Build shim.
@@ -222,6 +253,10 @@ private fun die(msg: String, code: Int = 2): Nothing {
     exitProcess(code)
 }
 
+/** "A-B" as a range, or null. */
+private fun range(v: String): IntRange? = Regex("""(\d{1,6})-(\d{1,6})""").matchEntire(v)?.destructured
+    ?.let { (a, b) -> a.toInt()..b.toInt() }?.takeIf { !it.isEmpty() }
+
 private fun loadSources(cls: String): List<Source> {
     val c = Class.forName(cls)
     val inst = c.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
@@ -250,46 +285,57 @@ private suspend fun run(source: Source, all: List<Source>, o: Opts): Int {
     fun arg(n: Int) = args.getOrNull(n) ?: die("$cmd: missing argument #$n\n$USAGE")
     fun page(n: Int) = o.page ?: args.getOrNull(n)?.toInt() ?: 1
     System.err.println("source: ${source.name} (${(source as? CatalogueSource)?.lang}) id=${source.id} ${source.base().orEmpty()}")
+    appView = PreviewView.app(source)
 
     when (cmd) {
         "sources" -> emit(o, buildJsonArray {
             all.forEach { add(buildJsonObject { put("name", it.name); put("lang", (it as? CatalogueSource)?.lang); put("id", it.id); put("baseUrl", it.base()) }) }
         }) { all.joinToString("\n") { "${it.name}\t${(it as? CatalogueSource)?.lang}\t${it.id}\t${it.base()}" } }
-        "popular" -> printPage(o, source.getPopularManga(page(1)))
-        "latest" -> printPage(o, source.getLatestUpdates(page(1)))
-        "search" -> printPage(o, source.getSearchManga(page(2), arg(1), buildFilters(source, o)))
-        "url" -> printPage(o, source.getSearchManga(page(2), arg(1), source.getFilterList()))
+        "popular" -> listing(o, { page(1) }) { source.getPopularManga(it) }
+        "latest" -> listing(o, { page(1) }) { source.getLatestUpdates(it) }
+        "search" -> buildFilters(source, o).let { filters -> listing(o, { page(2) }) { source.getSearchManga(it, arg(1), filters) } }
+        "url" -> listing(o, { page(2) }) { source.getSearchManga(it, arg(1), source.getFilterList()) }
         "manga", "details", "chapters" -> {
-            val stored = storedManga(cmd, args.drop(2))
-            val manga = stored.applyTo(resolveManga(source, arg(1)))
-            val update = withTitleHint(cmd) { source.getMangaUpdate(manga, stored.chapters, cmd != "chapters", cmd != "details") }
-            printManga(o, update.manga, update.chapters.takeIf { cmd != "details" })
+            val stored = storedManga(cmd, args.drop(2), o.genre)
+            val manga = stored.applyTo(resolveManga(source, arg(1), stored.title))
+            // The app passes the description it stored: one that comes back with text added grows on every refresh
+            if (cmd != "chapters") manga.description = STORED_DESCRIPTION
+            val update = source.getMangaUpdate(manga, stored.chapters, cmd != "chapters", cmd != "details")
+            val (details, chapters) = PreviewView.values(update)
+            val repeats = details.description?.let { STORED_DESCRIPTION in it && it.trim() != STORED_DESCRIPTION } == true
+            details.description = details.description?.replace(STORED_DESCRIPTION, "")?.trim()?.ifEmpty { null }
+            if (repeats) System.err.println("ext-run: WARN description: text was added to the stored description, so every refresh adds it again; set description from the site (null when it has none)")
+            printManga(o, details, chapters.takeIf { cmd != "details" }, PreviewView.related(update))
         }
         "pages" -> {
             val chapter = SChapter.create().apply {
                 url = stripBase(source, arg(1))
-                name = "ext-run"
+                name = o.name ?: "ext-run"
                 args.getOrNull(2)?.let { memo = Json.parseToJsonElement(it) as JsonObject }
             }
+            if (o.music != null && !PreviewView.hasMusicApi) die("pages --music: the app has no page music (Page.musicKey, HttpSource.musicRequest); use --app preview")
             val pages = source.getPageList(chapter)
-            val n = o.images ?: 2.takeIf { !System.getenv("EXT_RUN_SAVE_IMAGES").isNullOrEmpty() }
-            if (n == null) {
-                printPages(o, source, pages)
-            } else {
-                // Images as the reader loads them; a bad one is reported with the page list and fails the run.
+            val n = o.images ?: (0..1).takeIf { !System.getenv("EXT_RUN_SAVE_IMAGES").isNullOrEmpty() }
+            // Images as the reader loads them; a bad one is reported with the page list and fails the run.
+            val check = n?.let {
                 val warnings = mutableListOf<String>()
-                val loaded = runCatching { loadPageImages(source, pages, warnings, n) }
-                printPages(o, source, pages, ImageCheck(loaded.getOrNull(), loaded.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message}" }, warnings))
-                if (loaded.isFailure) return 1
+                val loaded = runCatching { loadPageImages(source, pages, warnings, n, o.parallel) }
+                ImageCheck(loaded.getOrNull(), loaded.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message}" }, warnings)
             }
+            val music = o.music?.let { m ->
+                val loaded = runCatching { loadMusic(source, pages, m) }
+                MusicCheck(loaded.getOrNull(), loaded.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message}" })
+            }
+            printPages(o, source, pages, check, music)
+            if (check?.error != null || music?.error != null || music?.tracks?.any { (it as JsonObject)["error"] != null } == true) return 1
         }
         "filters" -> {
             printFilters(o, buildFilters(source, o))
         }
         "related" -> {
-            val stored = storedManga(cmd, args.drop(2))
-            val manga = stored.applyTo(resolveManga(source, arg(1)))
-            printPage(o, MangasPage(withTitleHint(cmd) { (source as CatalogueSource).fetchRelatedMangaList(manga) }, false))
+            val stored = storedManga(cmd, args.drop(2), o.genre)
+            val manga = stored.applyTo(resolveManga(source, arg(1), stored.title))
+            printPage(o, MangasPage((source as CatalogueSource).fetchRelatedMangaList(manga), false))
         }
         "covers" -> return covers(source, o, args.drop(1))
         "sync" -> return sync(source, o, args.drop(1))
@@ -311,8 +357,11 @@ private fun browse(source: Source, urlArg: String?): Int {
     val url = urlArg ?: source.base() ?: die("browse: give a url (the source has no baseUrl)")
     val app = Injekt.get<android.app.Application>()
     val view = MainThread.executor.submit<android.webkit.WebView> {
+        // A site that turns away other languages (a redirect, a block) gets the source's, on every request of the page.
+        (source as? HttpSource)?.headers?.get("Accept-Language")?.let { WebViewGlue.originHeaders += WebViewGlue.OriginHeader("Accept-Language", it, listOf("*")) }
         android.webkit.WebView(app).apply {
             harnessOwned = true // never served from or recorded into fixtures
+            if (Harness.userAgentGiven) getSettings().userAgentString = Harness.userAgent
             getSettings().javaScriptEnabled = true
             getSettings().domStorageEnabled = true
             loadUrl(url)
@@ -419,7 +468,8 @@ private fun applyFilter(list: List<Filter<*>>, spec: String): String {
     val name = body.substringBefore('=').trim()
     var value: String? = if ('=' in body) body.substringAfter('=').trim() else null
     val settable = list.filter { it !is Filter.Header && it !is Filter.Separator }
-    val target: Filter<*> = if ('/' in name) {
+    val named = (settable + settable.filterIsInstance<Filter.Group<*>>().flatMap { it.items() }).any { it.name.trim().equals(name, true) }
+    val target: Filter<*> = if ('/' in name && !named) {
         val group = pick("group", settable.filterIsInstance<Filter.Group<*>>(), { it.name }, name.substringBefore('/').trim())
         pick("item in \"${group.name}\"", group.items(), { it.name }, name.substringAfter('/').trim())
     } else {
@@ -479,15 +529,18 @@ private fun stripBase(source: Source, u: String): String {
     return if (rest.isEmpty() || rest[0] in "/?#") rest.ifEmpty { "/" } else u
 }
 
+private const val STORED_DESCRIPTION = "(ext-run: stored description)"
+
 /** What the app has stored for a manga besides its url: `manga <url> [title] [memo] [chapters]`, told apart by shape. */
-private class StoredManga(val title: String?, val memo: JsonObject?, val chapters: List<SChapter>) {
+private class StoredManga(val title: String?, val memo: JsonObject?, val chapters: List<SChapter>, val genre: String?) {
     fun applyTo(m: SManga): SManga = m.apply {
+        this@StoredManga.genre?.let { genre = it }
         this@StoredManga.title?.let { title = it }
         this@StoredManga.memo?.let { memo = it }
     }
 }
 
-private fun storedManga(cmd: String, extra: List<String>): StoredManga {
+private fun storedManga(cmd: String, extra: List<String>, genre: String?): StoredManga {
     var title: String? = null
     var memo: JsonObject? = null
     var chapters: List<SChapter> = emptyList()
@@ -512,35 +565,29 @@ private fun storedManga(cmd: String, extra: List<String>): StoredManga {
             else -> if (title == null) title = a else die("$cmd: two titles given ('$title', '$a')")
         }
     }
-    return StoredManga(title, memo, chapters)
+    return StoredManga(title, memo, chapters, genre)
 }
 
 /**
- * Runs [block], turning an unset manga.title into a hint: the app's stored manga always has its title (from browse,
- * search or the deep link), a bare path here doesn't.
+ * A manga known only by its url. The app's stored manga always has a title, and core's KeiSource reads it, so the
+ * last path segment stands in for it; a source that looks the series up by title needs the real one passed.
  */
-private inline fun <T> withTitleHint(cmd: String, block: () -> T): T = try {
-    block()
-} catch (e: UninitializedPropertyAccessException) {
-    if (e.message?.contains("title") == true) {
-        System.err.println(
-            "ext-run: the source reads manga.title, which the app always has; give it: `$cmd <url> 'The Title'`, " +
-                "or pass the full http(s) URL so URL search finds the entry",
-        )
-    }
-    throw e
+private fun bareManga(url: String, title: String? = null): SManga = SManga.create().apply {
+    this.url = url
+    this.title = title ?: url.substringBefore('?').substringBefore('#').split('/').lastOrNull { it.isNotEmpty() } ?: url
+    if (title == null) System.err.println("ext-run: no title for $url, using '${this.title}'; pass `<url> 'The Title'` if the source reads it")
 }
 
 // An http(s) URL goes through URL search and keeps the SManga it returns (memo included), as the app does.
-private suspend fun resolveManga(source: Source, arg: String): SManga {
-    if (!arg.startsWith("http://") && !arg.startsWith("https://")) return SManga.create().apply { url = arg }
+private suspend fun resolveManga(source: Source, arg: String, title: String? = null): SManga {
+    if (!arg.startsWith("http://") && !arg.startsWith("https://")) return bareManga(arg, title)
     val found = source.getSearchManga(1, arg, source.getFilterList()).mangas.firstOrNull()
     if (found != null) {
         System.err.println("resolved $arg -> manga.url=${found.url}")
         return found
     }
     val path = stripBase(source, arg).also { System.err.println("URL search found nothing; using path $it") }
-    return SManga.create().apply { url = path }
+    return bareManga(path, title)
 }
 
 // ---------- output ----------
@@ -551,7 +598,8 @@ private inline fun <T> safe(block: () -> T): T? = try {
     null
 }
 
-private val statusNames = mapOf(0 to "UNKNOWN", 1 to "ONGOING", 2 to "COMPLETED", 3 to "LICENSED", 4 to "PUBLISHING_FINISHED", 5 to "CANCELLED", 6 to "ON_HIATUS")
+private val statusNames = mapOf(0 to "UNKNOWN", 1 to "ONGOING", 2 to "COMPLETED", 3 to "LICENSED", 4 to "PUBLISHING_FINISHED", 5 to "CANCELLED", 6 to "ON_HIATUS") +
+    PreviewView.statusNames
 
 private fun SManga.toJson() = buildJsonObject {
     put("url", safe { url })
@@ -564,6 +612,7 @@ private fun SManga.toJson() = buildJsonObject {
     put("description", description)
     put("update_strategy", update_strategy.name)
     put("initialized", initialized)
+    PreviewView.manga(this@toJson).forEach { (k, v) -> put(k, v) }
     if (memo.isNotEmpty()) put("memo", memo)
 }
 
@@ -574,13 +623,26 @@ private fun SChapter.toJson() = buildJsonObject {
     put("scanlator", scanlator)
     put("date_upload", date_upload)
     if (date_upload > 0) put("date", Instant.ofEpochMilli(date_upload).toString())
+    PreviewView.chapter(this@toJson).forEach { (k, v) -> put(k, v) }
     if (memo.isNotEmpty()) put("memo", memo)
 }
 
 private val pretty = Json { prettyPrint = true }
 
+/** What the app shows of the source (`--app`, preview API branches; PreviewView.app), else null. */
+private var appView: JsonObject? = null
+
 private fun emit(o: Opts, json: JsonElement, text: () -> String) {
-    println(if (o.json) pretty.encodeToString(JsonElement.serializer(), json) else text())
+    val app = appView
+    if (app == null) {
+        println(if (o.json) pretty.encodeToString(JsonElement.serializer(), json) else text())
+        return
+    }
+    if (o.json) {
+        println(pretty.encodeToString(JsonElement.serializer(), if (json is JsonObject) JsonObject(mapOf("app" to app) + json) else json))
+    } else {
+        println("app:         " + app.entries.joinToString(" ") { (k, v) -> "$k=${PreviewView.text(v)}" } + "\n" + text())
+    }
 }
 
 private fun <T> window(list: List<T>, o: Opts, head: Int = o.limit, tail: Int = 0): List<Pair<Int, T>?> {
@@ -589,7 +651,19 @@ private fun <T> window(list: List<T>, o: Opts, head: Int = o.limit, tail: Int = 
     return indexed.take(head) + listOf(null) + indexed.takeLast(tail)
 }
 
-private fun printPage(o: Opts, page: MangasPage) {
+/** Loads and prints a listing: one page, or with --pages A-B those in order on this source instance until one is the last, as scrolling does. */
+private suspend fun listing(o: Opts, page: () -> Int, load: suspend (Int) -> MangasPage) {
+    val range = o.pages ?: return printPage(o, load(page()))
+    val loaded = mutableListOf<Pair<Int, MangasPage>>()
+    for (n in range) {
+        System.err.println("page $n:")
+        loaded += n to load(n)
+        if (!loaded.last().second.hasNextPage) break
+    }
+    printPage(o, MangasPage(loaded.flatMap { it.second.mangas }, loaded.last().second.hasNextPage), loaded)
+}
+
+private fun printPage(o: Opts, page: MangasPage, parts: List<Pair<Int, MangasPage>> = emptyList()) {
     val warn = mutableListOf<String>()
     page.mangas.count { safe { it.title }.isNullOrBlank() }.takeIf { it > 0 }?.let { warn += "$it without title" }
     page.mangas.count { safe { it.url }.isNullOrBlank() }.takeIf { it > 0 }?.let { warn += "$it without url" }
@@ -601,11 +675,13 @@ private fun printPage(o: Opts, page: MangasPage) {
             put("count", page.mangas.size)
             put("hasNextPage", page.hasNextPage)
             put("warnings", JsonArray(warn.map(::JsonPrimitive)))
+            if (parts.isNotEmpty()) put("perPage", JsonArray(parts.map { (n, p) -> buildJsonObject { put("page", n); put("count", p.mangas.size); put("hasNextPage", p.hasNextPage) } }))
             put("mangas", JsonArray(page.mangas.map { it.toJson() }))
         },
     ) {
         buildString {
             appendLine("${page.mangas.size} manga, hasNextPage=${page.hasNextPage}")
+            parts.forEach { (n, p) -> appendLine("  page $n: ${p.mangas.size} manga, hasNextPage=${p.hasNextPage}") }
             if (warn.isNotEmpty()) appendLine("WARN: ${warn.joinToString()}")
             window(page.mangas, o).forEach { e ->
                 if (e == null) appendLine("  ... (${page.mangas.size - o.limit} more, --all)") else {
@@ -617,7 +693,7 @@ private fun printPage(o: Opts, page: MangasPage) {
     }
 }
 
-private fun printManga(o: Opts, m: SManga, chapters: List<SChapter>?) {
+private fun printManga(o: Opts, m: SManga, chapters: List<SChapter>?, related: Pair<Boolean, List<SManga>?> = false to null) {
     val warn = mutableListOf<String>()
     if (chapters != null) {
         chapters.count { it.chapter_number < 0 }.takeIf { it > 0 }?.let { warn += "$it chapters with chapter_number=-1" }
@@ -636,6 +712,7 @@ private fun printManga(o: Opts, m: SManga, chapters: List<SChapter>?) {
                 put("warnings", JsonArray(warn.map(::JsonPrimitive)))
                 put("chapters", JsonArray(chapters.map { it.toJson() }))
             }
+            if (related.first) put("related", related.second?.let { l -> JsonArray(l.map { it.toJson() }) } ?: kotlinx.serialization.json.JsonNull)
         },
     ) {
         buildString {
@@ -646,6 +723,8 @@ private fun printManga(o: Opts, m: SManga, chapters: List<SChapter>?) {
             appendLine("artist:      ${m.artist}")
             appendLine("status:      ${statusNames[m.status] ?: m.status}")
             appendLine("genre:       ${m.genre}")
+            PreviewView.manga(m).forEach { (k, v) -> appendLine("$k:".padEnd(12) + " " + PreviewView.text(v)) }
+            if (related.first) appendLine("related:     " + (related.second?.let { l -> "${l.size}" + l.take(5).joinToString(", ", " (", if (l.size > 5) ", ...)" else ")") { safe { it.title }.toString() }.takeIf { l.isNotEmpty() }.orEmpty() } ?: "null"))
             appendLine("initialized: ${m.initialized}")
             appendLine("description:\n" + (m.description ?: "null").prependIndent("  "))
             if (chapters != null) {
@@ -656,7 +735,8 @@ private fun printManga(o: Opts, m: SManga, chapters: List<SChapter>?) {
                     if (e == null) appendLine("  ...") else {
                         val (i, c) = e
                         val date = if (c.date_upload > 0) Instant.ofEpochMilli(c.date_upload).toString().take(10) else "-"
-                        appendLine("%4d. [%s] #%s %s | %s | %s".format(i + 1, date, c.chapter_number, safe { c.name }, c.scanlator, safe { c.url }))
+                        appendLine("%4d. [%s] #%s %s | %s | %s".format(i + 1, date, c.chapter_number, safe { c.name }, c.scanlator, safe { c.url }) +
+                            PreviewView.brief(PreviewView.chapter(c)).let { if (it.isEmpty()) "" else " | $it" })
                     }
                 }
             }
@@ -667,13 +747,18 @@ private fun printManga(o: Opts, m: SManga, chapters: List<SChapter>?) {
 /** `pages --images N`: what loading the first N images gave. */
 private class ImageCheck(val images: JsonArray?, val error: String?, val warnings: List<String>)
 
-private fun printPages(o: Opts, source: Source, pages: List<Page>, check: ImageCheck? = null) {
+/** `pages --music N`: what fetching the first N tracks gave. */
+private class MusicCheck(val tracks: JsonArray?, val error: String?)
+
+private fun printPages(o: Opts, source: Source, pages: List<Page>, check: ImageCheck? = null, music: MusicCheck? = null) {
     val noUrl = pages.count { it.imageUrl.isNullOrBlank() && it.url.isBlank() }
-    val hosts = pages.mapNotNull { (it.imageUrl ?: it.url).takeIf(String::isNotBlank)?.let { u -> runCatching { java.net.URI(u).host }.getOrNull() } }
+    // HttpUrl, not URI: a fragment the source appends (data for its interceptor, "#<url>|false|0") isn't URI-legal.
+    val hosts = pages.mapNotNull { (it.imageUrl ?: it.url).takeIf(String::isNotBlank)?.let { u -> u.toHttpUrlOrNull()?.host ?: runCatching { java.net.URI(u).host }.getOrNull() } }
         .groupingBy { it }.eachCount()
     val headers = (source as? HttpSource)?.let { s ->
         pages.firstOrNull { !it.imageUrl.isNullOrBlank() }?.let { p -> runCatching { s.harnessImageRequest(p).headers }.getOrNull() }
     }
+    val tracks = musicRuns(pages)
     emit(
         o,
         buildJsonObject {
@@ -683,12 +768,14 @@ private fun printPages(o: Opts, source: Source, pages: List<Page>, check: ImageC
             put(
                 "pages",
                 buildJsonArray {
-                    pages.forEach { p -> add(buildJsonObject { put("index", p.index); put("url", p.url); put("imageUrl", p.imageUrl) }) }
+                    pages.forEach { p -> add(buildJsonObject { put("index", p.index); put("url", p.url); put("imageUrl", p.imageUrl); PreviewView.page(p).forEach { (k, v) -> put(k, v) } }) }
                 },
             )
             check?.images?.let { put("images", it) }
             check?.error?.let { put("imageError", it) }
             check?.warnings?.takeIf { it.isNotEmpty() }?.let { w -> put("imageWarnings", JsonArray(w.map(::JsonPrimitive))) }
+            music?.tracks?.let { put("music", it) }
+            music?.error?.let { put("musicError", it) }
         },
     ) {
         buildString {
@@ -696,12 +783,25 @@ private fun printPages(o: Opts, source: Source, pages: List<Page>, check: ImageC
             if (noUrl > 0) appendLine("WARN: $noUrl pages with neither imageUrl nor url")
             if (pages.any { it.imageUrl == null && it.url.isNotBlank() }) appendLine("note: pages with url but no imageUrl need getImageUrl() (not called here)")
             headers?.let { appendLine("imageRequest headers: " + it.joinToString { (k, v) -> "$k: $v" }) }
+            if (tracks.any { it.first != null }) appendLine("music: " + tracks.joinToString { (k, r) -> "${r.first}-${r.last}=${k ?: "none"}" })
             window(pages, o, head = minOf(o.limit, 5), tail = 3).forEach { e ->
-                if (e == null) appendLine("  ...") else appendLine("%4d. %s".format(e.second.index, e.second.imageUrl ?: "url=" + e.second.url))
+                if (e == null) appendLine("  ...") else appendLine("%4d. %s".format(e.second.index, e.second.imageUrl ?: "url=" + e.second.url) +
+                    PreviewView.brief(PreviewView.page(e.second)).let { if (it.isEmpty()) "" else "  $it" })
             }
             check?.images?.forEach { appendLine("image: $it") }
             check?.error?.let { appendLine("IMAGE FAILED: $it") }
             check?.warnings?.forEach { appendLine("WARN: $it") }
+            music?.tracks?.forEach { t ->
+                t as JsonObject
+                fun f(k: String) = t[k]?.let(PreviewView::text)
+                appendLine(
+                    "music: key=${f("musicKey")} pages ${f("pages")}" + (if (t["repeat"] != null) " (repeat)" else "") +
+                        " musicRequest ${f("musicRequestMs")}ms" + (t["error"]?.let { " FAILED: ${PreviewView.text(it)}" } ?: ""),
+                )
+                t["request"]?.let { appendLine("  -> ${f("method")} ${f("url")} (on the wire)"); (it as JsonObject).forEach { (k, v) -> appendLine("     $k: ${PreviewView.text(v)}") } }
+                t["status"]?.let { appendLine("  <- ${f("status")} ${f("contentType")} length=${f("contentLength")} read=${f("bytesRead")} magic=${f("magic")} ${f("fetchMs")}ms" + (t["contentRange"]?.let { " range=${PreviewView.text(it)}" } ?: "")) }
+            }
+            music?.error?.let { appendLine("MUSIC FAILED: $it") }
         }.trimEnd()
     }
 }
@@ -770,9 +870,13 @@ private class SmokeStep(val name: String) {
 /** Thrown inside an op to record it as skipped (e.g. the source has no latest list), not failed. */
 private class SkipOp(val reason: String) : Exception(reason)
 
+/** The op smoke is in, for its time limit. */
+@Volatile private var runningStep = "browse"
+
 /** Runs [block] as one op: pass with its result, fail on an exception (null), skip on [SkipOp] (null). */
 private suspend fun <T> smokeStep(source: Source, name: String, steps: MutableList<SmokeStep>, block: suspend (SmokeStep) -> T): T? {
     val s = SmokeStep(name)
+    runningStep = name
     val t0 = System.nanoTime()
     val result = try {
         block(s).also { s.status = "pass" }
@@ -828,6 +932,9 @@ private val KNOWN_PLACEHOLDERS = mapOf<String, String>(
 
 /** Smallest width or height a real page has; anything under is an icon or a tracking pixel. */
 private const val MIN_PAGE_SIDE = 32
+
+/** A webtoon strip's slices are at least this wide. */
+private const val SLICE_WIDTH = 600
 
 /** Spread of every RGB channel over a grid of samples; 8 or less is one flat colour (a blank or placeholder image). */
 private fun isSingleColour(img: java.awt.image.BufferedImage): Boolean {
@@ -945,6 +1052,18 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
         return if (ok || (untestable != null && steps.isEmpty())) 0 else 1
     }
 
+    // EXT_RUN_SMOKE_MAX_S: a run still going after this long is reported as it stands, with the op it is in failed. A
+    // thread, not withTimeout: extension code blocks (OkHttp execute, Thread.sleep) and wouldn't be cancelled.
+    System.getenv("EXT_RUN_SMOKE_MAX_S")?.toLongOrNull()?.let { max ->
+        kotlin.concurrent.thread(isDaemon = true, name = "smoke-limit") {
+            Thread.sleep(max * 1000)
+            steps += SmokeStep(runningStep).apply { error = "java.io.IOException: timeout, still running after ${max / 60} min"; ms = max * 1000 }
+            finish()
+            System.out.flush()
+            Runtime.getRuntime().halt(1)
+        }
+    }
+
     // Self-hosted: the baseUrl is the user's own server (blank or loopback until set); no request goes out.
     val base = runCatching { source.base() }.getOrNull()
     val host = base?.toHttpUrlOrNull()?.host
@@ -1011,8 +1130,11 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
         check(bad == 0) { "$bad of ${knownHits.size} results for '$known' without title or url" }
         searchMangas += knownHits
         val own = (browseMangas ?: latestMangas).orEmpty().mapNotNull { safe { it.title } }.firstOrNull { it.isNotBlank() }
-        val ownQuery = own?.let { searchWords(it) }
-        val ownHits = ownQuery?.let { source.getSearchManga(1, it, source.getFilterList()).mangas }
+        var ownQuery = own?.let { searchWords(it) }
+        var ownHits = ownQuery?.let { source.getSearchManga(1, it, source.getFilterList()).mangas }
+        if (own != null && ownHits?.isEmpty() == true && own != ownQuery) { // a site that matches phrases finds only the title as it's written
+            source.getSearchManga(1, own, source.getFilterList()).mangas.takeIf { it.isNotEmpty() }?.let { ownQuery = own; ownHits = it }
+        }
         ownHits?.let { searchMangas += it }
         if (ownQuery != null && ownHits!!.isEmpty()) warnings += "search for '$ownQuery' (from its own ${if (browseMangas != null) "browse" else "latest"} list) found nothing"
         s.detail = buildJsonObject {
@@ -1027,7 +1149,7 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
     val candidates: List<SManga> = when {
         mangaArg != null -> {
             // Keep the listing's title when the given series is in it (the app always has it).
-            val resolved = try { resolveManga(source, mangaArg) } catch (e: Exception) { SManga.create().apply { url = stripBase(source, mangaArg) } }
+            val resolved = try { resolveManga(source, mangaArg) } catch (e: Exception) { bareManga(stripBase(source, mangaArg)) }
             listOf(listing?.firstOrNull { safe { it.url } == resolved.url } ?: resolved)
         }
         // A different series each run, so repeated runs cover more of the source.
@@ -1047,8 +1169,8 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
             for (listed in candidates) {
                 tried++
                 try {
-                    val update = source.getMangaUpdate(listed, emptyList(), true, false)
-                    val title = safe { update.manga.title }?.takeIf { it.isNotBlank() } ?: safe { listed.title }
+                    val (details, _) = PreviewView.values(source.getMangaUpdate(listed, emptyList(), true, false))
+                    val title = safe { details.title }?.takeIf { it.isNotBlank() } ?: safe { listed.title }
                     if (!title.isNullOrBlank()) {
                         opened = listed
                         s.detail = buildJsonObject {
@@ -1090,17 +1212,17 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
                 if (lastError != null && listed in fromLatest) break
                 tried++
                 try {
-                    val update = source.getMangaUpdate(listed, emptyList(), false, true)
-                    if (update.chapters.isNotEmpty()) {
+                    val (_, list) = PreviewView.values(source.getMangaUpdate(listed, emptyList(), false, true))
+                    if (list.isNotEmpty()) {
                         mangaUrl = listed.url
-                        chapters = update.chapters
+                        chapters = list
                         collectChapterWarnings(chapters, warnings)
                         if (listed in fromLatest) warnings += "${first.size} title(s) from its $listingName list had no chapters"
                         s.detail = buildJsonObject {
                             put("url", listed.url)
                             safe { listed.title }?.let { put("title", it) }
                             if (listed in fromLatest) put("from", "latest")
-                            put("chapterCount", update.chapters.size)
+                            put("chapterCount", list.size)
                             put("triedCandidates", tried)
                         }
                         return@smokeStep
@@ -1133,6 +1255,7 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
             smokeStep(source, "read", tried) { s ->
                 var n = 0
                 var lastError: Exception? = null
+                val failed = mutableListOf<String>()
                 // Newest first, then the oldest: locked/paid chapters are usually the newest ones.
                 for (chapter in (titleChapters.take(2) + titleChapters.takeLast(2)).distinct()) {
                     n++
@@ -1141,11 +1264,17 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
                         if (p.isNotEmpty()) {
                             pages = p
                             chapterUrl = chapter.url
-                            s.detail = buildJsonObject { put("chapterUrl", chapter.url); put("count", p.size); put("triedChapters", n) }
+                            s.detail = buildJsonObject {
+                                put("chapterUrl", chapter.url); put("count", p.size); put("triedChapters", n)
+                                if (failed.isNotEmpty()) put("failedChapters", JsonArray(failed.map(::JsonPrimitive)))
+                            }
+                            if (failed.isNotEmpty()) warnings += "read passed on a fallback chapter; failed before it: ${failed.joinToString("; ")}"
                             return@smokeStep
                         }
+                        failed += "${chapter.url}: 0 pages"
                     } catch (e: Exception) {
                         lastError = e
+                        failed += "${chapter.url}: ${e::class.simpleName}: ${e.message}"
                     }
                 }
                 throw lastError ?: IllegalStateException("0 pages among $n chapter(s) tried (locked/paid chapters are common)")
@@ -1171,7 +1300,7 @@ private suspend fun runSmoke(source: Source, mangaArg: String?): Int {
             while (next == null && others.isNotEmpty()) {
                 val listed = others.removeAt(0)
                 next = try {
-                    source.getMangaUpdate(listed, emptyList(), false, true).chapters.takeIf { it.isNotEmpty() }
+                    PreviewView.values(source.getMangaUpdate(listed, emptyList(), false, true)).second.takeIf { it.isNotEmpty() }
                 } catch (e: Exception) {
                     null
                 }
@@ -1207,24 +1336,25 @@ private suspend fun covers(source: Source, o: Opts, args: List<String>): Int {
         "search" -> source.getSearchManga(page(2), arg(1), buildFilters(source, o)).mangas
         "url" -> source.getSearchManga(page(2), arg(1), source.getFilterList()).mangas
         "manga", "details" -> {
-            val stored = storedManga("covers", args.drop(2))
-            val manga = stored.applyTo(resolveManga(source, arg(1)))
-            listOf(withTitleHint("covers manga") { source.getMangaUpdate(manga, stored.chapters, true, false) }.manga)
+            val stored = storedManga("covers", args.drop(2), o.genre)
+            val manga = stored.applyTo(resolveManga(source, arg(1), stored.title))
+            listOf(PreviewView.values(source.getMangaUpdate(manga, stored.chapters, true, false)).first)
         }
         else -> die("covers: '$inner' isn't a listing (popular, latest, search, url, manga)")
     }
     val http = source as? HttpSource
     val client = http?.client ?: Injekt.get<NetworkHelper>().client
     var failed = 0
-    val n = o.images ?: 3
-    val picked = mangas.filter { !it.thumbnail_url.isNullOrBlank() }.take(n)
+    val range = o.images ?: 0..2
+    val picked = mangas.filter { !it.thumbnail_url.isNullOrBlank() }.drop(range.first).take(range.count())
     val results = picked.map { m ->
         val url = m.thumbnail_url!!
         buildJsonObject {
             put("title", safe { m.title })
             put("thumbnail_url", url)
             try {
-                val request = okhttp3.Request.Builder().url(url).apply { http?.headers?.let { headers(it) } }.build()
+                val request = okhttp3.Request.Builder().url(url).apply { http?.headers?.let { headers(it) } }
+                    .cacheControl(okhttp3.CacheControl.Builder().noStore().build()).build()
                 client.newCall(request).await().use { r ->
                     put("status", r.code)
                     if (r.request.url.toString() != url) put("finalUrl", r.request.url.toString())
@@ -1326,37 +1456,55 @@ private suspend fun sync(source: Source, o: Opts, args: List<String>): Int {
         }
         else -> die("sync: unknown action '$action' (state, read, unread, favorite, unfavorite)")
     }
-    val state = withTitleHint("sync") { callSuspend(source, "getSyncState", manga) }
+    val state = callSuspend(source, "getSyncState", manga)
     val json = gettersJson(state)
     emit(o, json) { "sync state: " + pretty.encodeToString(JsonElement.serializer(), json) }
     return 0
 }
 
-/** The first [count] pages' images through source.client, as the reader (HttpPageLoader) loads them; throws on a bad one. */
-private suspend fun loadPageImages(source: Source, pages: List<Page>, warnings: MutableList<String>, count: Int = 2): JsonArray {
+/** A page image as the source's client delivered it. */
+private class LoadedImage(val url: okhttp3.HttpUrl, val headers: okhttp3.Headers, val bytes: ByteArray)
+
+/**
+ * The images at [range] through source.client, as the reader (HttpPageLoader) loads them; throws on a bad one.
+ * [parallel] at a time (the downloader loads 5), so an interceptor that needs a second connection to the same host shows.
+ */
+private suspend fun loadPageImages(source: Source, pages: List<Page>, warnings: MutableList<String>, range: IntRange = 0..1, parallel: Int = 1): JsonArray {
     val http = source as? HttpSource ?: throw IllegalStateException("source is not an HttpSource; can't exercise imageRequest/interceptors")
     val scrambleHeaderNames = listOf("x-scramble-grid", "x-scramble-seed", "x-scramble-algo", "x-enc-seed", "x-enc-algo")
     val digests = mutableListOf<String>()
     var singleColour = 0
-    val images = buildJsonArray {
-        // As the reader (HttpPageLoader): fresh Page objects from the list, getImageUrl() only when
-        // imageUrl is null or empty, then HttpSource.getImage() (cacheless client + awaitSuccess).
-        pages.take(count).map { Page(it.index, it.url, it.imageUrl) }.forEach { page ->
-            if (page.imageUrl.isNullOrEmpty()) page.imageUrl = http.getImageUrl(page)
-            http.getImage(page).use { response ->
-                val url = response.request.url
-                val bytes = response.body.bytes()
-                // EXT_RUN_SAVE_IMAGES (ext-run.sh --save-images DIR): keep what the reader would get, after the source's interceptors.
-                System.getenv("EXT_RUN_SAVE_IMAGES")?.takeIf { it.isNotEmpty() }?.let { dir ->
-                    val ext = response.body.contentType()?.subtype?.substringBefore('+')?.takeIf { it.matches(Regex("[a-z0-9]{2,5}")) } ?: "bin"
-                    java.io.File(dir).resolve("page${page.index}.$ext").writeBytes(bytes)
-                }
-                check(bytes.size >= 1024) { "body only ${bytes.size} bytes for $url" }
+    // As the reader (HttpPageLoader): fresh Page objects from the list, getImageUrl() only when
+    // imageUrl is null or empty, then HttpSource.getImage() (cacheless client + awaitSuccess).
+    suspend fun load(page: Page): LoadedImage {
+        if (page.imageUrl.isNullOrEmpty()) page.imageUrl = http.getImageUrl(page)
+        return http.getImage(page).use { response ->
+            val bytes = response.body.bytes()
+            // EXT_RUN_SAVE_IMAGES (ext-run.sh --save-images DIR): keep what the reader would get, after the source's interceptors.
+            System.getenv("EXT_RUN_SAVE_IMAGES")?.takeIf { it.isNotEmpty() }?.let { dir ->
+                val ext = response.body.contentType()?.subtype?.substringBefore('+')?.takeIf { it.matches(Regex("[a-z0-9]{2,5}")) } ?: "bin"
+                java.io.File(dir).resolve("page${page.index}.$ext").writeBytes(bytes)
+            }
+            LoadedImage(response.request.url, response.headers, bytes)
+        }
+    }
+    val wanted = pages.drop(range.first).take(range.count()).map { Page(it.index, it.url, it.imageUrl) }
+    check(wanted.isNotEmpty() || pages.isEmpty()) { "no page at index ${range.first}, the chapter has ${pages.size}" }
+    val gate = Semaphore(parallel)
+    val images = coroutineScope {
+        val ahead = if (parallel == 1) null else wanted.map { p -> async(Dispatchers.IO) { gate.withPermit { load(p) } } }
+        val loaded = wanted.indices.map { i -> suspend { ahead?.get(i)?.await() ?: load(wanted[i]) } }
+        buildJsonArray {
+            loaded.forEach { next ->
+                val image = next()
+                val url = image.url
+                val bytes = image.bytes
+                check(bytes.size >= 12) { "body only ${bytes.size} bytes for $url" }
                 digests += sha256(bytes)
                 KNOWN_PLACEHOLDERS[digests.last()]?.let { throw IllegalStateException("$url is $it, not a page") }
                 // AVIF/HEIF: no ImageIO reader on the JVM; the app decodes them, so check the ftyp brand instead.
                 val brand = bytes.copyOfRange(4, 12).toString(Charsets.ISO_8859_1)
-                if (brand.startsWith("ftyp") && brand.substring(4) in setOf("avif", "avis", "heic", "heix", "mif1")) {
+                if (bytes.size >= 1024 && brand.startsWith("ftyp") && brand.substring(4) in setOf("avif", "avis", "heic", "heix", "mif1")) {
                     add(
                         buildJsonObject {
                             put("url", url.toString())
@@ -1364,9 +1512,9 @@ private suspend fun loadPageImages(source: Source, pages: List<Page>, warnings: 
                             put("format", "${brand.substring(4)} (signature only, not decoded)")
                         },
                     )
-                    return@use
+                    return@forEach
                 }
-                val scrambleHeaders = scrambleHeaderNames.filter { response.header(it) != null }
+                val scrambleHeaders = scrambleHeaderNames.filter { image.headers[it] != null }
                 val iis = ImageIO.createImageInputStream(ByteArrayInputStream(bytes))
                 val reader = ImageIO.getImageReaders(iis).asSequence().firstOrNull()
                 val decoded = try {
@@ -1374,7 +1522,7 @@ private suspend fun loadPageImages(source: Source, pages: List<Page>, warnings: 
                 } catch (e: Exception) {
                     // TwelveMonkeys' WebP reader fails on some valid VP8 files that Android decodes
                     // ("Coordinate out of bounds"): accept a well-formed WebP header instead.
-                    webpSize(bytes)?.let { (w, h) ->
+                    webpSize(bytes)?.takeIf { bytes.size >= 1024 }?.let { (w, h) ->
                         add(
                             buildJsonObject {
                                 put("url", url.toString())
@@ -1385,13 +1533,15 @@ private suspend fun loadPageImages(source: Source, pages: List<Page>, warnings: 
                                 if (scrambleHeaders.isNotEmpty()) put("scrambleHeaders", JsonArray(scrambleHeaders.map(::JsonPrimitive)))
                             },
                         )
-                        return@use
+                        return@forEach
                     }
                     throw e
                 } finally {
                     reader?.dispose()
                 } ?: throw IllegalStateException("${bytes.size} bytes from $url don't decode as an image")
                 val (format, img) = decoded
+                // A body this small is a placeholder, unless it's as wide as a page: a blank separator slice.
+                check(bytes.size >= 1024 || img.width >= SLICE_WIDTH) { "body only ${bytes.size} bytes (${img.width}x${img.height}) for $url" }
                 check(img.width >= MIN_PAGE_SIDE && img.height >= MIN_PAGE_SIDE) { "$url is ${img.width}x${img.height}, too small to be a page" }
                 if (isSingleColour(img)) singleColour++
                 add(
@@ -1410,11 +1560,97 @@ private suspend fun loadPageImages(source: Source, pages: List<Page>, warnings: 
     // Byte-identical images on two pages can be a host placeholder or a chapter that repeats a panel
     // (NovelCool Cherry Blossoms After Winter Ch.150); known placeholders fail above by sha256.
     if (digests.size >= 2 && digests.distinct().size == 1) {
-        warnings += "pages ${pages[0].index} and ${pages[1].index} returned the same image (sha256 ${digests[0].take(16)})"
+        warnings += "pages ${wanted[0].index} and ${wanted[1].index} returned the same image (sha256 ${digests[0].take(16)})"
     }
-    check(images.size >= minOf(count, pages.size)) { "only ${images.size}/${minOf(count, pages.size)} page images downloaded" }
+    check(images.size >= wanted.size) { "only ${images.size}/${wanted.size} page images downloaded" }
     // One blank page happens (chapter separators); every page we loaded being one flat colour is a placeholder.
     if (singleColour > 0 && singleColour == images.size) throw IllegalStateException("page images are a single flat colour, a placeholder rather than pages")
     if (singleColour > 0) warnings += "$singleColour of ${images.size} page images is a single flat colour"
     return images
+}
+
+/** Runs of consecutive pages with the same Page.musicKey (null where the app has none or the page has no music). */
+private fun musicRuns(pages: List<Page>): List<Pair<String?, IntRange>> {
+    val runs = mutableListOf<Pair<String?, IntRange>>()
+    pages.forEach { p ->
+        val key = PreviewView.musicKey(p)
+        val last = runs.lastOrNull()
+        if (last != null && last.first == key && last.second.last + 1 == p.index) {
+            runs[runs.size - 1] = key to (last.second.first..p.index)
+        } else {
+            runs += key to (p.index..p.index)
+        }
+    }
+    return runs
+}
+
+/** What the first bytes of a body are: an ISO BMFF brand (`ftyp M4A`), a known audio signature, else hex. */
+private fun magic(b: ByteArray): String = when {
+    b.size >= 12 && b.copyOfRange(4, 8).toString(Charsets.ISO_8859_1) == "ftyp" -> "ftyp " + b.copyOfRange(8, 12).toString(Charsets.ISO_8859_1).trim()
+    b.size >= 3 && b.copyOfRange(0, 3).toString(Charsets.ISO_8859_1) == "ID3" -> "ID3 (mp3)"
+    b.size >= 4 && b.copyOfRange(0, 4).toString(Charsets.ISO_8859_1) in setOf("OggS", "RIFF", "fLaC") -> b.copyOfRange(0, 4).toString(Charsets.ISO_8859_1)
+    b.size >= 2 && b[0] == 0xFF.toByte() && (b[1].toInt() and 0xF6) == 0xF0 -> "ADTS (aac)"
+    b.size >= 2 && b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0 -> "MPEG audio frame (mp3)"
+    else -> b.take(12).joinToString("") { "%02x".format(it) }.ifEmpty { "<empty>" }
+}
+
+private const val MUSIC_READ_CAP = 64 * 1024L
+
+/**
+ * `pages --music N`: the first [count] distinct Page.musicKey tracks, fetched as the app fetches one right before it
+ * plays or downloads it: HttpSource.musicRequest(page), then the request on source.client. The first track is asked
+ * for once more at the end, so what the source keeps between calls (a cached signed url) shows in the timing and the
+ * request log. Reads at most [MUSIC_READ_CAP] bytes of each body.
+ */
+private suspend fun loadMusic(source: Source, pages: List<Page>, count: Int): JsonArray {
+    val http = source as? HttpSource ?: throw IllegalStateException("source is not an HttpSource; can't call musicRequest")
+    val runs = musicRuns(pages).filter { it.first != null }
+    val keys = runs.map { it.first!! }.distinct().take(count)
+    check(keys.isNotEmpty()) { "no page has a musicKey" }
+    val calls = keys.map { it to false } + (keys.first() to true)
+    return buildJsonArray {
+        calls.forEach { (key, repeat) ->
+            val page = pages.first { PreviewView.musicKey(it) == key }
+            add(
+                buildJsonObject {
+                    put("musicKey", key)
+                    put("pages", runs.filter { it.first == key }.joinToString(",") { "${it.second.first}-${it.second.last}" })
+                    if (repeat) put("repeat", true)
+                    val t0 = System.nanoTime()
+                    val request = runCatching { PreviewView.musicRequest(http, page) }
+                    put("musicRequestMs", (System.nanoTime() - t0) / 1_000_000)
+                    val req = request.getOrElse {
+                        put("error", "musicRequest: ${it::class.simpleName}: ${it.message}")
+                        return@buildJsonObject
+                    }
+                    // The request as it goes on the wire: seen by a network interceptor after the source's own (core's
+                    // browser headers, Range ...) and BridgeInterceptor. response.request can't show it: an interceptor
+                    // may hand back a response carrying the request as the source built it.
+                    val wire = java.util.concurrent.atomic.AtomicReference<okhttp3.Request>()
+                    val client = http.client.newBuilder().addNetworkInterceptor { chain -> wire.set(chain.request()); chain.proceed(chain.request()) }.build()
+                    val t1 = System.nanoTime()
+                    runCatching {
+                        client.newCall(req).await().use { response ->
+                            val sent = wire.get() ?: throw IllegalStateException("no request reached the network (served from the cache?)")
+                            put("method", sent.method)
+                            put("url", "${sent.url.scheme}://${sent.url.host}${sent.url.encodedPath}" + (sent.url.queryParameterNames.takeIf { it.isNotEmpty() }?.joinToString("&", "?") { "$it=…" } ?: ""))
+                            put("request", buildJsonObject { sent.headers.forEach { (k, v) -> put(k, v) } })
+                            put("status", response.code)
+                            put("contentType", response.header("Content-Type"))
+                            put("contentLength", response.header("Content-Length"))
+                            response.header("Content-Range")?.let { put("contentRange", it) }
+                            val buf = okio.Buffer()
+                            val src = response.body.source()
+                            while (buf.size < MUSIC_READ_CAP && src.read(buf, MUSIC_READ_CAP - buf.size) != -1L) Unit
+                            val bytes = buf.readByteArray()
+                            put("fetchMs", (System.nanoTime() - t1) / 1_000_000)
+                            put("bytesRead", bytes.size)
+                            put("magic", magic(bytes))
+                            if (!response.isSuccessful) put("error", "HTTP ${response.code}")
+                        }
+                    }.onFailure { put("error", "${it::class.simpleName}: ${it.message}") }
+                },
+            )
+        }
+    }
 }

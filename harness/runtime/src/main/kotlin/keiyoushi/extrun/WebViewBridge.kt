@@ -264,8 +264,8 @@ object WebViewBridge {
     }
 
     /**
-     * View.dispatchTouchEvent: the event's pointers in CSS pixels (view pixels over the display density, the inverse of
-     * what a source multiplies by), fingertip size and pressure, as one CDP touch event in the page.
+     * View.dispatchTouchEvent: the event's pointers in CSS pixels (view pixels over the display density, which the
+     * page reports as its devicePixelRatio, see `open`: the inverse of what a source multiplies by), fingertip size and pressure, as one CDP touch event in the page.
      */
     fun touch(view: WebView, e: android.view.MotionEvent) {
         val density = android.content.res.Resources.getSystem().getDisplayMetrics().density
@@ -438,7 +438,7 @@ object WebViewBridge {
 
     private fun cookieJson(c: Cookie) = buildJsonObject {
         put("name", c.name)
-        put("value", c.value)
+        put("value", Secrets.restore(c.value))
         put("domain", if (c.hostOnly) c.domain else ".${c.domain}")
         put("path", c.path)
         put("expires", if (c.persistent) c.expiresAt / 1000.0 else -1.0)
@@ -462,7 +462,7 @@ object WebViewBridge {
             // phone that matches the engine; here the engine is desktop Chrome, and desktop Chrome claiming Android
             // fails Cloudflare's managed check (measured 2026-10-10, README "Parity with the app"). So the app's default
             // UA becomes the browser's own; any other UA a source sets is used as given.
-            val ua = s.userAgentOverride()?.takeUnless { it == Harness.userAgent }
+            val ua = s.userAgentOverride()?.takeUnless { it == Harness.userAgent && !Harness.userAgentGiven }
             if (ua != null && "Android" in ua && androidUaWarned.compareAndSet(false, true)) {
                 System.err.println(
                     "  ! webview: a WebView sets an Android User-Agent, but the sidecar is desktop Chrome (platform hints, " +
@@ -472,6 +472,8 @@ object WebViewBridge {
             }
             put("userAgent", ua)
             put("javaScriptEnabled", s.javaScriptEnabled)
+            // The page's devicePixelRatio, as on a device (touch() converts MotionEvents back by the same density).
+            put("density", android.content.res.Resources.getSystem().getDisplayMetrics().density)
             put("tick", Harness.tick)
             put("blockImages", s.blockNetworkImage || !s.loadsImagesAutomatically)
             put("bridges", bridgeDefs(view.jsInterfaces))

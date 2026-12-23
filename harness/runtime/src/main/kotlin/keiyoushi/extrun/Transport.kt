@@ -50,6 +50,8 @@ object Transport {
         val n = requestCount.incrementAndGet()
         requestKeys.add(request.url.host + "/" + request.url.pathSegments.firstOrNull().orEmpty())
         val start = System.nanoTime()
+        // Anikku's OkHttp (5.3) doesn't show it: its upstream keeps the default trust.
+        if (FixtureServer.started) runCatching { chain.x509TrustManagerOrNull }.getOrNull()?.let { FixtureServer.trust(request.method, request.url, it) }
         val response = try {
             chain.proceed(request)
         } catch (e: IOException) {
@@ -96,7 +98,8 @@ object Transport {
         val canonical = fixtureFile(dir, request)
         if (canonical.exists()) return canonical
         val literal = fixtureFile(dir, request, canonical = false)
-        return if (literal != canonical && literal.exists()) literal else canonical
+        if (literal != canonical && literal.exists()) return literal
+        return Secrets.scrubRequest(request)?.let { fixtureFile(dir, it) }?.takeIf { it.exists() } ?: canonical
     }
 
     // Characters a name keeps literal (the rest of RFC 3986's sub-delims stay percent-encoded); '&', '=', '+', '/' never change.
@@ -130,14 +133,53 @@ object Transport {
 
     /**
      * A query as fixture names spell it: [canonicalEncoding] per parameter, minus cache busters
-     * (`retry=<currentTimeMillis>`, `_=<ms>`, `t=<seconds>`, `rnd=0.123...`) and any `--fixture-ignore-param` name.
+     * (`retry=<currentTimeMillis>`, `_=<ms>`, `t=<seconds>`, `rnd=0.123...`, any name with the current epoch millis)
+     * and any `--fixture-ignore-param` name.
      * Null when nothing is left.
      */
     fun canonicalQuery(query: String): String? = query.split('&').filter { p ->
         val name = canonicalEncoding(p.substringBefore('='))
         val value = p.substringAfter('=', "")
-        name !in Harness.ignoreParams && !(name.lowercase() in cacheBusters && bustValue.matches(value))
+        name !in Harness.ignoreParams && !(name.lowercase() in cacheBusters && bustValue.matches(value)) && !isNowMillis(value) &&
+            !(Harness.wrappedEpochParams && wrapsNow(value))
     }.joinToString("&") { canonicalEncoding(it) }.ifEmpty { null }
+
+    private val epochIn = Regex("""(?<![0-9])(\d{10}|\d{13})(?![0-9])""")
+
+    /**
+     * A value (url-encoded, maybe base64 or base64url) whose text holds the current time as epoch seconds or millis
+     * (within a week): a client-made time token (Harness.wrappedEpochParams). Plain digits are [isNowMillis]'s.
+     */
+    internal fun wrapsNow(value: String): Boolean {
+        if (value.length < 12 || value.all { it in '0'..'9' }) return false
+        val decoded = runCatching { java.net.URLDecoder.decode(value, Charsets.UTF_8) }.getOrDefault(value)
+        val texts = buildList {
+            add(decoded)
+            // The whole value, or each dot-separated part (`<base64 payload>.<signature>`, JWT-style).
+            for (part in listOf(decoded) + decoded.split('.')) {
+                val b64 = part.trim().trimEnd('=')
+                if (b64.length < 12 || !b64.all { it.isLetterOrDigitAscii() || it in "+/-_" }) continue
+                val std = b64.replace('-', '+').replace('_', '/')
+                runCatching { java.util.Base64.getDecoder().decode(std + "=".repeat((4 - std.length % 4) % 4)) }.getOrNull()
+                    ?.takeIf { bytes -> bytes.count { it in 0x20..0x7e } >= bytes.size * 0.9 }
+                    ?.let { add(String(it, Charsets.ISO_8859_1)) }
+            }
+        }
+        val now = System.currentTimeMillis()
+        return texts.any { t ->
+            epochIn.findAll(t).any { m ->
+                val n = m.value.toLong().let { if (m.value.length == 10) it * 1000 else it }
+                kotlin.math.abs(n - now) < 7 * 86_400_000L
+            }
+        }
+    }
+
+    /**
+     * Any parameter whose value is the current time in epoch millis (within a week, so a recording replays for
+     * days) is a cache buster whatever its name (MangaK's `cv=`): a real parameter almost never is one.
+     */
+    private fun isNowMillis(value: String): Boolean =
+        value.length == 13 && value.all { it in '0'..'9' } && kotlin.math.abs(value.toLong() - System.currentTimeMillis()) < 7 * 86_400_000L
 
     private fun sha1(b: ByteArray) = MessageDigest.getInstance("SHA-1").digest(b).joinToString("") { "%02x".format(it) }
 
@@ -249,10 +291,10 @@ object Transport {
 
     /**
      * Redacted header values: the old whole-value "<redacted>" means nothing replayed; a value carrying a
-     * placeholder (a cookie, a token header) replays only --offline, so a run with the network never sends
+     * placeholder (a cookie, a token header) replays only --offline (or --fill-misses), so a run with the network never sends
      * one to the site.
      */
-    private fun replayable(v: String) = v != REDACTED && (Harness.offline || !Secrets.carriesRedaction(v))
+    private fun replayable(v: String) = v != REDACTED && (Harness.replayOnly || !Secrets.carriesRedaction(v))
 
     private val httpDate = java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
 
@@ -350,6 +392,10 @@ object Transport {
         val status = line() ?: return null
         val parts = status.split(' ', limit = 3)
         val code = parts.getOrNull(1)?.toIntOrNull() ?: return null
+        if (code in 100..199 && code != 101) { // an interim response (103 Early Hints) before the real one
+            while (!line().isNullOrEmpty()) Unit
+            return parseHttpFile(bytes.copyOfRange(i, bytes.size))
+        }
         val headers = mutableListOf<Pair<String, String>>()
         while (true) {
             val h = line() ?: break
@@ -384,28 +430,31 @@ object Transport {
     /**
      * Records an exchange as the fixture server saw it: the request as the app sent it and the response as
      * the site sent it. The fixture file holds the decoded body, as always (readable, and what WebView
-     * replays and older tools read); an encoded body also goes to `<fixture>.raw` byte for byte.
+     * replays and older tools read); an encoded body also goes to `<fixture>.raw` byte for byte. [partial]: a stream
+     * the app closed before its end, kept as far as it got.
      */
-    fun saveWire(fixture: File, request: Request, r: FixtureServer.Reply) {
+    fun saveWire(fixture: File, request: Request, r: FixtureServer.Reply, partial: Boolean = false) {
         val encodings = r.headers.filter { it.first.equals("Content-Encoding", ignoreCase = true) }
             .flatMap { it.second.split(',') }.map { it.trim().lowercase() }.filter { it.isNotEmpty() && it != "identity" }
         val headers = Headers.Builder().apply { r.headers.forEach { (k, v) -> addUnsafeNonAscii(k, v) } }.build()
         // The secrets this exchange carries, so a login body that echoes its own session cookie is scrubbed now.
         request.headers.forEach { (k, v) -> Secrets.learnHeader(k, v) }
         headers.forEach { (k, v) -> Secrets.learnHeader(k, v) }
-        var decoded = if (encodings.isEmpty()) r.body else decode(r.body, encodings)
+        var decoded = if (encodings.isEmpty()) r.body else decode(r.body, encodings, partial)
+        decoded?.let(Secrets::learnBody)
         // A body holding a secret is kept decoded and scrubbed, without the encoded copy.
         val scrubbed = decoded?.let(Secrets::scrubBody)
         if (scrubbed != null) decoded = scrubbed
-        val keepRaw = encodings.isNotEmpty() && scrubbed == null
+        val keepRaw = encodings.isNotEmpty() && scrubbed == null && !(partial && decoded != null)
         fixture.parentFile.mkdirs()
         fixture.writeBytes(decoded ?: r.body)
         val raw = File(fixture.path + ".raw")
         if (keepRaw) raw.writeBytes(r.body) else raw.delete()
-        Secrets.recorded(fixture)
+        Secrets.recorded(fixture, request)
         metaFile(fixture).writeText(
             buildJsonObject {
                 put("code", r.code)
+                if (partial) put("partial", true)
                 if (r.message.isNotEmpty()) put("message", r.message)
                 put("url", Secrets.scrub(request.url.toString()))
                 headers["Content-Type"]?.let { put("contentType", it) }
@@ -425,7 +474,7 @@ object Transport {
     }
 
     /** [body] with its Content-Encodings undone (last applied first), or null for one this can't decode. */
-    private fun decode(body: ByteArray, encodings: List<String>): ByteArray? = try {
+    private fun decode(body: ByteArray, encodings: List<String>, partial: Boolean = false): ByteArray? = try {
         encodings.asReversed().fold(body) { b, enc ->
             val algorithm: okhttp3.CompressionInterceptor.DecompressionAlgorithm? = when (enc) {
                 "gzip", "x-gzip" -> okhttp3.Gzip
@@ -434,7 +483,15 @@ object Transport {
                 else -> null
             }
             when {
-                algorithm != null -> algorithm.decompress(Buffer().write(b)).buffer().use { it.readByteArray() }
+                algorithm != null -> algorithm.decompress(Buffer().write(b)).buffer().use { src ->
+                    val out = Buffer()
+                    try {
+                        while (src.read(out, 8192) != -1L) Unit
+                    } catch (e: IOException) {
+                        if (!partial || out.size == 0L) throw e
+                    }
+                    out.readByteArray()
+                }
                 enc == "deflate" -> inflate(b)
                 else -> return null
             }
@@ -514,10 +571,13 @@ object Transport {
         } catch (_: IllegalArgumentException) {
             return
         }
-        store(fixtureFile(dir, request), body, code, finalUrl ?: url, contentType)
+        store(fixtureFile(dir, request), request, body, code, finalUrl ?: url, contentType)
+        FixtureServer.recorded.incrementAndGet()
     }
 
     fun logWebView(method: String, url: String, status: Int, via: String, type: String, error: String?) {
+        // A WebView miss counts with OkHttp's in the fixture server's summary (compare reads it).
+        if (via == "miss") FixtureServer.misses.incrementAndGet()
         // Only what went to the site (or stands in for it): not loadData documents, extension-intercepted or blocked requests.
         val n = if (via == "live" || via == "fixture" || via == "map" || via == "failed") {
             url.toHttpUrlOrNull()?.let { webviewKeys.add(it.host + "/" + it.pathSegments.firstOrNull().orEmpty()) }
@@ -548,32 +608,22 @@ object Transport {
      */
     private fun store(
         fixture: File,
+        request: Request,
         bytes: ByteArray,
         code: Int,
         url: String,
         contentType: String?,
-        request: Request? = null,
-        responseHeaders: Headers? = null,
     ) {
         fixture.parentFile.mkdirs()
+        Secrets.learnBody(bytes)
         fixture.writeBytes(Secrets.scrubBody(bytes) ?: bytes)
         File(fixture.path + ".raw").delete() // a WebView recording replaces a wire one
-        Secrets.recorded(fixture)
+        Secrets.recorded(fixture, request)
         metaFile(fixture).writeText(
             buildJsonObject {
                 put("code", code)
                 put("url", Secrets.scrub(url))
                 contentType?.let { put("contentType", it) }
-                responseHeaders?.let { put("headers", headersJson(it)) }
-                request?.let {
-                    put(
-                        "request",
-                        buildJsonObject {
-                            put("method", it.method)
-                            put("headers", headersJson(it.headers))
-                        },
-                    )
-                }
             }.toString(),
         )
     }

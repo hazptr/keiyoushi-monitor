@@ -35,6 +35,15 @@ object Harness {
 
     /** No network at all: a request without a fixture (or --map file) fails, and so does a WebView's. */
     var offline = false
+
+    /**
+     * --fill-misses (compare's base run): replay fixtures as --offline does (recorded challenges, placeholders and
+     * repeats included), but a request (or WebView request) the dir lacks goes to the network and is recorded.
+     */
+    var fillMisses = false
+
+    /** Fixtures answer as recorded, never re-fetched: --offline or --fill-misses. */
+    val replayOnly: Boolean get() = offline || fillMisses
     var refresh = false
     var verbose = false
     /** --map: canonical URL ([Transport.mapKey]) -> the file that answers it. */
@@ -42,6 +51,13 @@ object Harness {
 
     /** --fixture-ignore-param: query parameters fixture names leave out (besides timestamp cache busters). */
     val ignoreParams = mutableSetOf<String>()
+
+    /**
+     * Also leave out of fixture names a parameter whose value wraps the current time (base64 or url-encoded text
+     * holding an epoch within a week, like a signed stream url's client-made `token=<base64 "1764...|...">`).
+     * Set by the anime CLI; the manga CLI keeps the narrower rule (plain epoch millis), so its fixture names don't change.
+     */
+    @Volatile var wrappedEpochParams = false
     var dataDir = File(System.getenv("EXT_RUN_DATA") ?: "/tmp/ext-run")
     val prefOverrides = mutableMapOf<String, String>()
 
@@ -51,8 +67,26 @@ object Harness {
     /** Engine name passed to the WebView sidecar (nodriver only knows chrome). */
     const val BROWSER = "chrome"
 
-    /** The app's default User-Agent (NetworkPreferences.defaultUserAgent), what OkHttp sends unless a source sets its own. */
-    val userAgent: String get() = eu.kanade.tachiyomi.network.NetworkPreferences.DEFAULT_USER_AGENT
+    /**
+     * The app's default User-Agent (NetworkPreferences.defaultUserAgent), what OkHttp sends unless a source sets its own.
+     * Each app module's NetworkPreferences port has a DEFAULT_USER_AGENT constant (Mihon's, Anikku's); core reads the
+     * one on the classpath, since it doesn't depend on an app module.
+     */
+    val userAgent: String get() = userAgentSetting ?: appUserAgent
+
+    private val appUserAgent: String by lazy {
+        Class.forName("eu.kanade.tachiyomi.network.NetworkPreferences").getField("DEFAULT_USER_AGENT").get(null) as String
+    }
+
+    /** --user-agent: the app's "default user agent" setting ("app": left at its default). */
+    private var userAgentSetting: String? = null
+
+    /** Was --user-agent given: then a WebView sends it as it is, though the sidecar is desktop Chrome. */
+    val userAgentGiven get() = userAgentSetting != null
+
+    fun setUserAgent(ua: String) {
+        userAgentSetting = if (ua == "app") appUserAgent else ua
+    }
 }
 
 class HarnessApplication : Application() {
@@ -185,15 +219,17 @@ object HarnessCookieJar : CookieJar {
         val f = file ?: return
         if (!f.exists()) return
         val now = System.currentTimeMillis()
-        val loaded = read(f).filter { it.expiresAt > now }
+        val loaded = read(f).filter { it.expiresAt > now && !Secrets.carriesRedaction(it.value) }
         loaded.forEach { store.putIfAbsent(key(it), it) }
         System.err.println("ext-run: ${loaded.size} cookie(s) from ${f.name} (kept across runs)")
     }
 
     /** Writes the jar back: the file's cookies, minus what this run deleted, plus this run's (newer)
-     * ones. Under a lock, so parallel runs on one file merge instead of overwriting each other. */
+     * ones. Under a lock, so parallel runs on one file merge instead of overwriting each other. A replay
+     * (--offline, --fill-misses) writes nothing: its cookies are the recording's, redacted, not a live session's. */
     fun save() {
         val f = file ?: return
+        if (Harness.replayOnly) return
         try {
             f.parentFile?.mkdirs()
             RandomAccessFile(File(f.path + ".lock"), "rw").channel.use { ch ->
@@ -202,7 +238,7 @@ object HarnessCookieJar : CookieJar {
                     val merged = LinkedHashMap<String, Cookie>()
                     if (f.exists()) read(f).forEach { merged[key(it)] = it }
                     deleted.forEach { merged.remove(it) }
-                    store.values.forEach { merged[key(it)] = it }
+                    store.values.filterNot { Secrets.carriesRedaction(it.value) }.forEach { merged[key(it)] = it }
                     val out = buildJsonArray { merged.values.filter { it.expiresAt > now }.forEach { add(toJson(it)) } }
                     val tmp = File(f.path + ".tmp")
                     tmp.writeText(out.toString())
@@ -281,7 +317,7 @@ object WebStorage {
     /** Writes back the file's origins with this run's changed ones replaced, under the cookie file's lock. */
     fun save() {
         val f = file ?: return
-        if (changed.isEmpty()) return
+        if (changed.isEmpty() || Harness.replayOnly) return
         try {
             RandomAccessFile(File(f.path.removeSuffix(".storage.json") + ".lock"), "rw").channel.use { ch ->
                 ch.lock().use {

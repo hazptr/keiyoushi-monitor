@@ -38,6 +38,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509ExtendedKeyManager
+import javax.net.ssl.X509TrustManager
 import kotlin.concurrent.thread
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -115,7 +116,34 @@ object FixtureServer {
     }
 
     private val serverTls: SSLContext by lazy { SSLContext.getInstance("TLS").apply { init(arrayOf(keyManager), null, null) } }
-    private val clientTls: HandshakeCertificates by lazy { HandshakeCertificates.Builder().addTrustedCertificate(ca.certificate).build() }
+
+    // The platform's roots too: a source's own trust manager may wrap this one, and it checks the site's chain upstream.
+    private val clientTls: HandshakeCertificates by lazy {
+        HandshakeCertificates.Builder().addPlatformTrustedCertificates().addTrustedCertificate(ca.certificate).build()
+    }
+
+    /**
+     * The JVM's default trust store with the run's CA added, for a source that builds its own trust manager from the
+     * system's (`TrustManagerFactory.init(null)` plus a root of its own): the hop to this server is still trusted.
+     */
+    private fun trustCaByDefault() {
+        val store = java.security.KeyStore.getInstance("JKS")
+        File(System.getProperty("java.home"), "lib/security/cacerts").inputStream().use { store.load(it, null) }
+        store.setCertificateEntry("ext-run-fixture-server", ca.certificate)
+        val file = File.createTempFile("ext-run-trust", ".jks").apply { deleteOnExit() }
+        val password = "ext-run"
+        file.outputStream().use { store.store(it, password.toCharArray()) }
+        System.setProperty("javax.net.ssl.trustStore", file.path)
+        System.setProperty("javax.net.ssl.trustStoreType", "JKS")
+        System.setProperty("javax.net.ssl.trustStorePassword", password)
+    }
+
+    /** The trust manager of the client that sent a request, when it isn't the one [install] set. */
+    private val trust = ConcurrentHashMap<String, X509TrustManager>()
+
+    fun trust(method: String, url: HttpUrl, manager: X509TrustManager) {
+        if (manager !== clientTls.trustManager) trust[key(method, url.toString())] = manager
+    }
 
     // ---- the server ----
 
@@ -139,6 +167,8 @@ object FixtureServer {
 
     /** Puts the server under [builder]: every connection goes to it, whatever host or address OkHttp resolved. */
     fun install(builder: OkHttpClient.Builder) {
+        trustCaByDefault()
+        Secrets.atExit()
         val target = InetSocketAddress(InetAddress.getLoopbackAddress(), server.localPort)
         builder
             .proxy(Proxy.NO_PROXY)
@@ -181,7 +211,8 @@ object FixtureServer {
      * nor recorded (a frame stream isn't a fixture), so the source's WebSocket works in a recording run as in the
      * app. Offline it fails like a miss (a 504 the app's WebSocket reports as a failed handshake).
      */
-    private fun tunnel(w: Wire, ins: InputStream, out: OutputStream) {
+    private fun tunnel(asked: Wire, ins: InputStream, out: OutputStream) {
+        val w = restored(asked)
         val label = "${w.method} ${w.url}"
         if (Harness.offline) {
             misses.incrementAndGet()
@@ -239,7 +270,104 @@ object FixtureServer {
     }
 
     /** A response as it goes on the wire: status, headers in order, body bytes as sent (still encoded). */
-    class Reply(val code: Int, val message: String, val headers: List<Pair<String, String>>, val body: ByteArray)
+    class Reply(val code: Int, val message: String, val headers: List<Pair<String, String>>, val body: ByteArray, val live: LiveBody? = null)
+
+    /**
+     * A site's body read on its own thread. One without a length that is still open after [STREAM_AFTER_MS] (a
+     * long-poll, a server-sent stream) goes to the app as it arrives, instead of once the site ends it.
+     */
+    class LiveBody(private val call: okhttp3.Call, private val response: okhttp3.Response) {
+        private val buffer = ByteArrayOutputStream()
+        private val lock = Object()
+        private var ended = false
+        private var error: IOException? = null
+
+        /** Records what was read, once: at the end, when the app closes the stream, or when the run exits. */
+        @Volatile var finish: (partial: Boolean) -> Unit = {}
+        private val finished = java.util.concurrent.atomic.AtomicBoolean()
+
+        fun read() {
+            try {
+                response.use {
+                    val source = it.body.source()
+                    val chunk = ByteArray(16 * 1024)
+                    while (true) {
+                        val n = source.read(chunk)
+                        if (n < 0) break
+                        synchronized(lock) { buffer.write(chunk, 0, n); lock.notifyAll() }
+                    }
+                }
+            } catch (e: IOException) {
+                error = e
+            } finally {
+                synchronized(lock) { ended = true; lock.notifyAll() }
+            }
+        }
+
+        /** The whole body when it ends within [ms] (0: however long it takes), else null; throws what the read failed with. */
+        fun whole(ms: Long): ByteArray? = synchronized(lock) {
+            val deadline = System.currentTimeMillis() + ms
+            while (!ended) {
+                val left = if (ms == 0L) 0L else (deadline - System.currentTimeMillis()).also { if (it <= 0) return null }
+                lock.wait(left)
+            }
+            error?.let { throw it }
+            buffer.toByteArray()
+        }
+
+        /** The bytes after [from], waiting for more; null at the end of the body. */
+        fun next(from: Int): ByteArray? = synchronized(lock) {
+            while (buffer.size() <= from && !ended) lock.wait()
+            if (buffer.size() > from) buffer.toByteArray().copyOfRange(from, buffer.size()) else error?.let { throw it }
+        }
+
+        fun soFar(): ByteArray = synchronized(lock) { buffer.toByteArray() }
+        fun cancel() = call.cancel()
+
+        fun finishOnce(partial: Boolean) {
+            if (finished.compareAndSet(false, true)) finish(partial)
+        }
+    }
+
+    private const val STREAM_AFTER_MS = 2_000L
+    private val streams = ConcurrentHashMap.newKeySet<LiveBody>()
+
+    /** The run ends: streams still open are recorded as far as they got. */
+    fun finishStreams() = streams.forEach { it.finishOnce(partial = true) }
+
+    /** Passes [r]'s open body on chunk by chunk until the site ends it or the app closes the connection. */
+    private fun stream(r: Reply, live: LiveBody, ins: InputStream, out: OutputStream) {
+        val sb = StringBuilder("HTTP/1.1 ${r.code}").append(if (r.message.isEmpty()) "" else " ${r.message}").append("\r\n")
+        r.headers.forEach { (k, v) -> if (k.lowercase() !in framingHeaders) sb.append(k).append(": ").append(v).append("\r\n") }
+        sb.append("Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n")
+        // Nothing more comes on this connection (Connection: close), so a read returns only when the app closes it.
+        thread(isDaemon = true, name = "ext-run-fixture-stream") {
+            runCatching { ins.read() }
+            live.cancel()
+        }
+        var partial = true
+        try {
+            out.write(sb.toString().toByteArray(Charsets.UTF_8))
+            out.flush()
+            var sent = 0
+            while (true) {
+                val chunk = live.next(sent) ?: break
+                out.write("${chunk.size.toString(16)}\r\n".toByteArray())
+                out.write(chunk)
+                out.write("\r\n".toByteArray())
+                out.flush()
+                sent += chunk.size
+            }
+            partial = false
+            live.finishOnce(partial)
+            out.write("0\r\n\r\n".toByteArray())
+            out.flush()
+        } finally {
+            live.cancel()
+            live.finishOnce(partial)
+            streams -= live
+        }
+    }
 
     private val bodyMethods = setOf("POST", "PUT", "PATCH", "PROPPATCH", "REPORT")
 
@@ -282,6 +410,11 @@ object FixtureServer {
                             break
                         }
                         val reply = respond(w) ?: break // null: upstream failed; closing makes the app's call fail
+                        if (reply.live != null) {
+                            raw.soTimeout = 0
+                            stream(reply, reply.live, ins, out)
+                            break
+                        }
                         write(out, w, reply)
                         out.flush()
                         if (w.close) break
@@ -398,13 +531,13 @@ object FixtureServer {
             ?: fixture?.takeIf { it.exists() && !Harness.refresh }
                 // Recording: a fixture holding a Cloudflare challenge is fetched again, so the retry after the
                 // WebView solved it records the page instead of replaying the challenge.
-                ?.takeUnless { !Harness.offline && Transport.isChallenge(it) }
+                ?.takeUnless { !Harness.replayOnly && Transport.isChallenge(it) }
                 // With the network, a body that carries a placeholder (a scrubbed token or cookie value the source
                 // reads and sends back) is fetched again: replayed, the placeholder would go to the site.
-                ?.takeUnless { !Harness.offline && Secrets.carriesRedaction(String(it.readBytes(), Charsets.ISO_8859_1)) }
-            // Offline, a repeat beyond what was recorded gets the last recording (fixtures from before
+                ?.takeUnless { !Harness.replayOnly && Secrets.carriesRedaction(String(it.readBytes(), Charsets.ISO_8859_1)) }
+            // Replay-only, a repeat beyond what was recorded gets the last recording (fixtures from before
             // repeats were recorded hold one response per request).
-            ?: fixture?.takeIf { Harness.offline }?.let(::lastRecorded)
+            ?: fixture?.takeIf { Harness.replayOnly }?.let(::lastRecorded)
         if (existing != null) {
             replayed.incrementAndGet()
             val reply = Transport.replay(existing, w.method, w.url, legacyRedirect = true)
@@ -419,8 +552,12 @@ object FixtureServer {
             return Reply(504, "", listOf("Content-Type" to "text/plain"), "ext-run --offline: no fixture $path\n".toByteArray())
         }
         val reply = forward(w) ?: return null
+        reply.live?.let { live ->
+            if (fixture != null) live.finish = { partial -> Transport.saveWire(fixture, request, Reply(reply.code, reply.message, reply.headers, live.soFar()), partial) }
+            streams += live
+        }
         if (fixture != null) {
-            Transport.saveWire(fixture, request, reply)
+            if (reply.live == null) Transport.saveWire(fixture, request, reply)
             recorded.incrementAndGet()
             note(w, Exchange("rec"))
         } else {
@@ -447,7 +584,7 @@ object FixtureServer {
         val counter = occurrences.computeIfAbsent(base.path) { AtomicInteger() }
         val n = synchronized(counter) {
             val current = counter.get()
-            if (current > 0 && !Harness.offline && Transport.isChallenge(nth(base, current))) current else counter.incrementAndGet()
+            if (current > 0 && !Harness.replayOnly && Transport.isChallenge(nth(base, current))) current else counter.incrementAndGet()
         }
         return nth(base, n)
     }
@@ -474,6 +611,9 @@ object FixtureServer {
             .connectTimeout(30.seconds)
             .readTimeout(60.seconds)
             .callTimeout(3.minutes)
+            // The source's client got past its own hostname check (some set a lenient hostnameVerifier for a
+            // mismatched certificate); the chain is still verified, and the app side checks the name itself.
+            .hostnameVerifier { _, _ -> true }
             .build()
     }
 
@@ -485,16 +625,37 @@ object FixtureServer {
     }
 
     /** Fails the request instead of sending a placeholder to the site (it came from a replayed fixture). */
-    private fun refusePlaceholder(w: Wire): Boolean {
+    private fun refusePlaceholder(w: Wire, asked: Wire = w): Boolean {
         val where = placeholderIn(w) ?: return false
         System.err.println("  ! ext-run: ${w.method} ${w.url} not sent: a redacted fixture placeholder would go to the site in $where")
-        failures[key(w.method, w.url.toString())] =
+        failures[key(asked.method, asked.url.toString())] =
             IOException("ext-run: a redacted fixture placeholder would go to the site in $where (a value the source took from a replayed response; use a fresh --fixtures dir)")
         return true
     }
 
-    private fun forward(w: Wire): Reply? {
-        if (refusePlaceholder(w)) return null
+    private val trusting = ConcurrentHashMap<X509TrustManager, OkHttpClient>()
+
+    /** The upstream client for [w]: with the source's own trust manager if it set one, so it accepts what the source does. */
+    private fun clientFor(w: Wire): OkHttpClient {
+        val manager = trust[key(w.method, w.url.toString())] ?: return client
+        return trusting.computeIfAbsent(manager) {
+            val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(it), null) }
+            client.newBuilder().sslSocketFactory(tls.socketFactory, it).build()
+        }
+    }
+
+    /** [w] with compare's known secrets in place of the placeholders the base took from the recording. */
+    private fun restored(w: Wire) = Wire(
+        w.method,
+        Secrets.restore(w.url.toString()).toHttpUrl(),
+        w.headers.map { (k, v) -> k to Secrets.restore(v) },
+        w.body?.let { Secrets.restore(String(it, Charsets.ISO_8859_1)).toByteArray(Charsets.ISO_8859_1) },
+        w.close,
+    )
+
+    private fun forward(asked: Wire): Reply? {
+        val w = restored(asked)
+        if (refusePlaceholder(w, asked)) return null
         // The request carries the app's Accept-Encoding, so this client's BridgeInterceptor neither adds its own
         // nor decodes: the body comes back as the site sent it. Cookie, User-Agent and Host pass through as given.
         val headers = Headers.Builder().apply {
@@ -503,10 +664,15 @@ object FixtureServer {
         upstream.incrementAndGet()
         return try {
             val req = Request.Builder().url(w.url).headers(headers).method(w.method, requestBody(w.method, w.body)).build()
-            client.newCall(req).execute().use { r -> Reply(r.code, r.message, r.headers.toList(), r.body.bytes()) }
+            val call = clientFor(asked).newCall(req)
+            val r = call.execute()
+            val body = LiveBody(call, r)
+            pool.execute(body::read)
+            val whole = body.whole(if (r.body.contentLength() < 0) STREAM_AFTER_MS else 0)
+            Reply(r.code, r.message, r.headers.toList(), whole ?: ByteArray(0), body.takeIf { whole == null })
         } catch (e: IOException) {
             System.err.println("  ! upstream ${w.method} ${w.url} failed: ${e::class.simpleName}")
-            failures[key(w.method, w.url.toString())] = e
+            failures[key(asked.method, asked.url.toString())] = e
             null
         }
     }

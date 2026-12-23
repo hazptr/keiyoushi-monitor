@@ -15,7 +15,7 @@ class NetworkPreferences {
 
     val dohProvider: Int = -1
 
-    val defaultUserAgent: String = DEFAULT_USER_AGENT
+    val defaultUserAgent: String get() = keiyoushi.extrun.Harness.userAgent // --user-agent, else DEFAULT_USER_AGENT
 
     companion object {
         const val DEFAULT_USER_AGENT =

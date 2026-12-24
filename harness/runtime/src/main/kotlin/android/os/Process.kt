@@ -11,6 +11,9 @@ object Process {
     @JvmStatic fun myPid(): Int = ProcessHandle.current().pid().toInt()
     @JvmStatic fun myTid(): Int = Thread.currentThread().threadId().toInt()
     @JvmStatic fun myUid(): Int = 10_000
+    /** SystemClock.elapsedRealtime() when the process started: that shim's own zero point. */
+    @JvmStatic fun getStartElapsedRealtime(): Long = 1_000_000
+    @JvmStatic fun getStartUptimeMillis(): Long = 1_000_000
     @JvmStatic fun setThreadPriority(priority: Int) = Unit
     @JvmStatic fun setThreadPriority(tid: Int, priority: Int) = Unit
 }

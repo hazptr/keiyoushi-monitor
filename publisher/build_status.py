@@ -31,6 +31,7 @@ UNTESTABLE_RULES = [
      "Self-hosted, needs your own server to test"),
     (re.compile(r"NoClassDefFoundError|NoSuchMethodError|NoSuchFieldError|NoSuchAlgorithmException|ext-run: the source uses an Android class|isn't supported in the harness|postUrl", re.I),
      "Our tester can't run this one yet, a gap on our side"),
+    (re.compile(r"Keiyoushi Runtime", re.I), "Needs the Keiyoushi Runtime app, which our tester can't run"),
     (re.compile(r"\b(log ?in|sign ?in|session expired|credentials|username or password|refresh token)\b|\bwebview\b", re.I),
      "Needs an account or a WebView step in the app"),
 ]

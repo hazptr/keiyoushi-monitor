@@ -759,11 +759,8 @@ class Client:
         ]
         if st.user_agent or st.ua_metadata:
             cmds.append(send("Network.setUserAgentOverride", self.ua_override(st)))
-        if kind == "page" and st.density > 0:
-            # devicePixelRatio = the display density, as in an app WebView (a source scales the page's CSS pixels by
-            # it for MotionEvents); the window keeps its size, so the CSS viewport and screen stay desktop Chrome's.
-            cmds.append(send("Emulation.setDeviceMetricsOverride", {
-                "width": 0, "height": 0, "deviceScaleFactor": st.density, "mobile": False}))
+        # ext-run also sets devicePixelRatio to the emulated display's density here. Not on the runners: with it
+        # Cloudflare's challenge never passes there (27 of 27 sources, 2026-12-24), without it it does.
         if kind == "page":
             # Only the page (and its in-process frames): bypassing CSP inside an out-of-process
             # iframe makes Cloudflare's Turnstile frame fail its managed challenge (checked on
